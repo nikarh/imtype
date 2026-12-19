@@ -98,6 +98,11 @@ impl Typer {
         };
         // The keyboard is there from the start, with a keymap, rather than made when the first key is due
         typer.upload_keymap()?;
+        if typer.im.is_some() && !typer.state.active {
+            // A field that already has focus hears of the new input method now, and turns its text input on again a
+            // moment later: the first request would otherwise find no input method and type
+            typer.acknowledged()?;
+        }
         Ok(typer)
     }
 

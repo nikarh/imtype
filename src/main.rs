@@ -32,7 +32,7 @@ Usage:
 
 Options:
   -V, --version           print the version
-  --idle SECS             how long a daemon this starts stays without requests (default 600)
+  --idle SECS             how long a daemon this starts stays without requests (default 600, 0: for good)
 
 Environment:
   IMTYPE_SOCKET           the daemon's socket, instead of $XDG_RUNTIME_DIR/imtype-<display>.sock

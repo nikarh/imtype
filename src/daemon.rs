@@ -40,8 +40,10 @@ pub fn run(socket: &Path, idle: Duration) -> Result<(), Box<dyn std::error::Erro
             tracing::info!("compositor gone ({e}), exiting");
             return Ok(());
         }
+        // An idle time of 0 keeps the daemon for the whole session
+        let forever = idle.is_zero();
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() && clients.is_empty() {
+        if !forever && left.is_zero() && clients.is_empty() {
             return shut_down(socket, &listener, &mut typer);
         }
         let ready = {
@@ -55,7 +57,11 @@ pub fn run(socket: &Path, idle: Duration) -> Result<(), Box<dyn std::error::Erro
                     .iter()
                     .map(|c| PollFd::new(&c.stream, PollFlags::IN)),
             );
-            let timeout = Timespec::try_from(left).ok();
+            let timeout = if forever {
+                None
+            } else {
+                Timespec::try_from(left).ok()
+            };
             poll(&mut fds, timeout.as_ref())?;
             fds.iter()
                 .map(|f| !f.revents().is_empty())

@@ -61,6 +61,7 @@ class Case:
     expect_error: str = ""  # imtype must fail with this in its error, with no app
     im_newline: str = "\n"  # what a newline committed through the input method becomes in a terminal
     backspace: str = "\x7f"  # what BackSpace sends in a terminal
+    late_daemon: bool = False  # the daemon is started anew once the field already has focus
 
 
 def text_app(toolkit):
@@ -88,6 +89,12 @@ CASES = [
     # Alacritty turns its text input on a moment after it has focus
     Case("alacritty", "sway", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
          im_newline="\r"),
+    # A daemon that starts while the field already has focus finds its input method, not only after a refocus.
+    # Alacritty (winit) turns its text input on again only when it gets focus anew: it gets keys until then, which
+    # is why the daemon is best started with the session (imtype --idle 0 status)
+    Case("gtk4-late-daemon", "sway", text_app("gtk4"), "text", "input-method", late_daemon=True),
+    Case("alacritty-late-daemon", "sway", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "keyboard",
+         late_daemon=True),
     Case("tmux-in-foot", "sway", ["foot", "tmux", "-f", "/dev/null", "-L", "imtype", "new", CAT], "terminal",
          "input-method"),
     # The same toolkits with their input method support off: the keyboard takes over
@@ -194,6 +201,18 @@ def imtype(args, env):
         return {"ok": False, "error": (result.stdout + result.stderr).strip()}
 
 
+def stop_daemons(run):
+    """Ends the imtype daemon serving this socket, as if it had exited idle"""
+    for proc in Path("/proc").iterdir():
+        try:
+            environ = (proc / "environ").read_bytes().split(b"\0")
+            cmdline = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if b"daemon" in cmdline and f"XDG_RUNTIME_DIR={run}".encode() in environ:
+            os.kill(int(proc.name), signal.SIGTERM)
+
+
 def expected(case, via):
     """What the application should hold after STEPS, delivered the way imtype says it was"""
     text = ""
@@ -272,6 +291,8 @@ def run_case(case, server):
         except TimeoutError:
             pass
 
+        if case.late_daemon:
+            stop_daemons(run)
         vias = set()
         for kind, arg in STEPS:
             if kind == "key":
