@@ -158,7 +158,11 @@ impl Typer {
             return Ok(Response::done(Via::InputMethod));
         }
         self.preedit = false;
-        for run in self.keymap.runs(text) {
+        let runs = self.keymap.runs(text);
+        if runs.first().is_some_and(|r| r.keymap.is_none()) {
+            self.refresh_keymap()?;
+        }
+        for run in runs {
             if let Some(keymap) = run.keymap {
                 self.upload(&keymap)?;
             }
@@ -190,8 +194,8 @@ impl Typer {
         self.queue.roundtrip(&mut self.state)?;
         if let Some(keymap) = keymap {
             self.upload(&keymap)?;
-        } else if self.keyboard.is_none() {
-            self.upload_keymap()?;
+        } else {
+            self.refresh_keymap()?;
         }
         self.press(stroke)?;
         if self.input_method().is_some() {
@@ -249,6 +253,15 @@ impl Typer {
             self.queue.dispatch_pending(&mut self.state)?;
         }
         Ok(true)
+    }
+
+    /// Uploads the keymap again, changed so the compositor can't skip it: see `Keymap::refreshed`
+    fn refresh_keymap(&mut self) -> Result<(), Error> {
+        if self.keyboard.is_none() {
+            return self.upload_keymap();
+        }
+        let text = self.keymap.refreshed();
+        self.upload(&text)
     }
 
     fn upload_keymap(&mut self) -> Result<(), Error> {

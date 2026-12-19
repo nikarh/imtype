@@ -65,6 +65,8 @@ pub struct Keymap {
     /// The character on each pool key, and when it was last typed
     keys: HashMap<char, (u32, u64)>,
     clock: u64,
+    /// Which of two otherwise equal keymaps `text` makes: see `refreshed`
+    variant: bool,
 }
 
 impl Default for Keymap {
@@ -73,6 +75,7 @@ impl Default for Keymap {
         let mut keymap = Self {
             keys: HashMap::new(),
             clock: 0,
+            variant: false,
         };
         let ascii: Vec<char> = (' '..='~').collect();
         keymap.assign(&ascii);
@@ -182,6 +185,17 @@ impl Keymap {
         true
     }
 
+    /// The same keymap, but different from the one uploaded last, to upload before a request's first key.
+    ///
+    /// Smithay (niri, up to its 26.04 release; fixed upstream) only passes a virtual keyboard's keymap on when it
+    /// differs from the last one it sent, and a window that binds its keyboard later gets the compositor's own keymap
+    /// instead. An identical keymap would be skipped, so the two variants differ by an unused key. On other
+    /// compositors this is one more keymap event.
+    pub fn refreshed(&mut self) -> String {
+        self.variant = !self.variant;
+        self.text()
+    }
+
     /// The keymap in xkb's text format, NUL-terminated as the protocol wants
     pub fn text(&self) -> String {
         let mut codes = String::new();
@@ -192,6 +206,10 @@ impl Keymap {
         };
         for (name, code) in NAMED {
             key(code, name);
+        }
+        if self.variant {
+            // Never pressed: keycode 0 is reserved
+            key(0, "VoidSymbol");
         }
         for (_, sym, code, _, _) in MODIFIERS {
             key(code, sym);
@@ -299,6 +317,19 @@ mod tests {
                 .iter()
                 .all(|s| s.code != 1 && s.code != 14 && s.code != 15 || s.code == 28)
         );
+    }
+
+    #[test]
+    fn refreshed_keymaps_alternate() {
+        let mut keymap = Keymap::default();
+        let first = keymap.text();
+        let second = keymap.refreshed();
+        assert_ne!(first, second);
+        assert_eq!(keymap.text(), second);
+        assert_eq!(keymap.refreshed(), first);
+        // The characters keep their keys
+        let runs = keymap.runs("abc");
+        assert!(runs[0].keymap.is_none());
     }
 
     #[test]
