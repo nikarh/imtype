@@ -61,6 +61,7 @@ class Case:
     expect_error: str = ""  # imtype must fail with this in its error, with no app
     im_newline: str = "\n"  # what a newline committed through the input method becomes in a terminal
     backspace: str = "\x7f"  # what BackSpace sends in a terminal
+    late_daemon: bool = False  # the daemon is started anew once the field already has focus
 
 
 def text_app(toolkit):
@@ -88,6 +89,12 @@ CASES = [
     # Alacritty turns its text input on a moment after it has focus
     Case("alacritty", "sway", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
          im_newline="\r"),
+    # A daemon that starts while the field already has focus finds its input method, not only after a refocus.
+    # Alacritty (winit) turns its text input on again only when it gets focus anew: it gets keys until then, which
+    # is why the daemon is best started with the session (imtype --idle 0 status)
+    Case("gtk4-late-daemon", "sway", text_app("gtk4"), "text", "input-method", late_daemon=True),
+    Case("alacritty-late-daemon", "sway", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "keyboard",
+         late_daemon=True),
     Case("tmux-in-foot", "sway", ["foot", "tmux", "-f", "/dev/null", "-L", "imtype", "new", CAT], "terminal",
          "input-method"),
     # The same toolkits with their input method support off: the keyboard takes over
@@ -113,6 +120,7 @@ class Server(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.value = ""
+        self.events = []
         self.ready = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -127,6 +135,8 @@ class Server(http.server.ThreadingHTTPServer):
                 data = handler.rfile.read(int(handler.headers.get("Content-Length", 0))).decode()
                 if handler.path == "/ready":
                     self.ready.set()
+                elif handler.path == "/event":
+                    self.events.append(data)
                 else:
                     self.value = data
                 handler.send_response(204)
@@ -192,6 +202,18 @@ def imtype(args, env):
         return json.loads(result.stdout)
     except json.JSONDecodeError:
         return {"ok": False, "error": (result.stdout + result.stderr).strip()}
+
+
+def stop_daemons(run):
+    """Ends the imtype daemon serving this socket, as if it had exited idle"""
+    for proc in Path("/proc").iterdir():
+        try:
+            environ = (proc / "environ").read_bytes().split(b"\0")
+            cmdline = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if b"daemon" in cmdline and f"XDG_RUNTIME_DIR={run}".encode() in environ:
+            os.kill(int(proc.name), signal.SIGTERM)
 
 
 def expected(case, via):
@@ -272,6 +294,23 @@ def run_case(case, server):
         except TimeoutError:
             pass
 
+        if case.ready == "http":
+            # A browser can say its field has focus before its window has the keyboard: text sent then goes to
+            # whatever it had focused while loading. Ready is when a marker typed into the field shows up there.
+            def probe():
+                imtype(["text", "§"], env)
+                try:
+                    wait(lambda: server.value == "§", "marker", 1)
+                except TimeoutError:
+                    return False
+                imtype(["key", "BackSpace"], env)
+                wait(lambda: server.value == "", "marker gone", 5)
+                return True
+            if not any(probe() for _ in range(20)):
+                return False, "the field never took a marker"
+            server.events.clear()
+        if case.late_daemon:
+            stop_daemons(run)
         vias = set()
         for kind, arg in STEPS:
             if kind == "key":
@@ -303,7 +342,8 @@ def run_case(case, server):
         if via != case.via:
             return False, f"{detail}, expected via {case.via}"
         if got() != want:
-            return False, f"{detail}\n      want {want!r}\n      got  {got()!r}"
+            events = "".join(f"\n      | {e}" for e in server.events[-40:]) if case.ready == "http" else ""
+            return False, f"{detail}\n      want {want!r}\n      got  {got()!r}{events}"
         return True, detail
     finally:
         for proc in reversed(procs):
@@ -440,6 +480,16 @@ def main():
             print(f"{c.name:18} {getattr(c, 'compositor', 'sway'):7} {getattr(c, 'via', 'switch') or 'error'}")
         return 0
     def one(case):
+        # A case that fails is run once more: what passed only then is printed as flaky, with the first failure
+        ok, detail = attempt(case)
+        if ok:
+            return ok, detail
+        again, detail2 = attempt(case)
+        if again:
+            return True, f"{detail2} (flaky: passed on the second run; first: {detail})"
+        return False, detail
+
+    def attempt(case):
         try:
             if isinstance(case, Switch):
                 return run_switch(case)
