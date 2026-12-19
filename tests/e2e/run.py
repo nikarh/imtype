@@ -128,6 +128,13 @@ CASES = [
     Case("hyprland-gtk4", "hyprland", text_app("gtk4"), "text", "input-method"),
     Case("hyprland-alacritty", "hyprland", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
          im_newline="\r"),
+    # river-classic (0.3), the last river with its window management built in: river 0.4 and later need a separate
+    # window manager, none of which Arch packages
+    Case("river-gtk4", "river", text_app("gtk4"), "text", "input-method"),
+    Case("river-alacritty", "river", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
+         im_newline="\r"),
+    Case("river-gtk4-no-im", "river", text_app("gtk4"), "text", "keyboard",
+         env={"GTK_IM_MODULE": "gtk-im-context-simple"}),
     Case("cage-gtk4", "cage", text_app("gtk4"), "text", "keyboard"),
     Case("weston-gtk4", "weston", [], "text", "", expect_error="the compositor has no"),
 ]
@@ -236,6 +243,14 @@ def start_compositor(name, run, gpu=False):
         cmd = ["sway", "-c", str(conf)]
     elif name == "labwc":
         cmd = ["labwc"]
+    elif name == "river":
+        # Its init script sets up the seat and the layout generator; Russian is the active layout, as on sway (river
+        # has no command to switch layouts: Russian comes first)
+        init = run / "river-init"
+        init.write_text("#!/bin/sh\nriverctl keyboard-layout ru,lv\nriverctl default-layout rivertile\n"
+                        f"touch {run / 'river-ready'}\nexec rivertile -view-padding 0 -outer-padding 0\n")
+        init.chmod(0o755)
+        cmd = ["river", "-c", str(init)]
     elif name == "cage":
         # cage shows one app; a client that keeps the display open stands in until the case starts its own
         cmd = ["cage", "-d", "--", "sleep", "infinity"]
@@ -271,6 +286,8 @@ def start_compositor(name, run, gpu=False):
         env["SWAYSOCK"] = str(next(p for p in run.iterdir() if p.name.startswith("sway-ipc.")))
         # Russian is the active layout: a keyboard that followed the seat's layout would type Cyrillic for Latin
         subprocess.run(["swaymsg", "-q", "input type:keyboard xkb_switch_layout 1"], env=env, check=True)
+    elif name == "river":
+        wait((run / "river-ready").exists, "river init")
     elif name == "niri":
         wait(lambda: any(p.name.startswith("niri.wayland-") for p in run.iterdir()), "niri IPC")
         env["NIRI_SOCKET"] = str(next(p for p in run.iterdir() if p.name.startswith("niri.wayland-")))
