@@ -145,6 +145,7 @@ app ends up with, and checks which path imtype chose:
 | labwc | GTK 4, Alacritty | |
 | niri (nested in sway) | GTK 4, Alacritty (ctrl+u arrives as keypad Enter, a smithay bug, see below) | GTK 4 with its input method off |
 | Hyprland (on a DRM device) | GTK 4, Alacritty | |
+| river (river-classic 0.3) | GTK 4, Alacritty | GTK 4 with its input method off |
 | cage | | GTK 4 (no input method protocol) |
 | weston | | fails with a clear error (no seat, no virtual keyboard) |
 

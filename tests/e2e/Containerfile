@@ -1,7 +1,7 @@
 # Everything the end-to-end tests run: compositors, toolkits, terminals and browsers. Rebuilt by CI when this changes
 FROM docker.io/library/archlinux:latest
 RUN pacman -Syu --noconfirm --needed \
-        sway labwc cage weston hyprland niri mesa xorg-xwayland wayland-utils \
+        sway labwc river-classic cage weston hyprland niri mesa xorg-xwayland wayland-utils \
         foot kitty alacritty wezterm xterm tmux \
         gtk3 gtk4 python-gobject pyside6 qt6-wayland \
         chromium firefox \
