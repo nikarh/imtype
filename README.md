@@ -173,8 +173,11 @@ skipped for the same reason.
 Smithay fixed it by reworking virtual keyboards into regular input devices
 ([Smithay/smithay#2159](https://github.com/Smithay/smithay/pull/2159), commit `2bf8be86`), and niri master uses
 that ([niri-wm/niri#4548](https://github.com/niri-wm/niri/pull/4548), commit `7da6ae44`). Update niri once a release
-includes it. Meanwhile a key press on a physical keyboard makes niri send its keymap again, after which
-imtype's next keymap change reaches the window. The `niri-alacritty` end-to-end case expects the buggy `\r`.
+includes it. Confirmed fixed on niri master at commit `5e10102d` (2026-12-19): with it, the `niri-alacritty`
+end-to-end case gets the right `\x15`, and `niri-gtk4` and `niri-gtk4-no-im` pass as well. Meanwhile, on 26.04, a key
+press on a physical keyboard is expected to make niri send its keymap again, after which imtype's next keymap change
+reaches the window (not covered by the tests). The `niri-alacritty` end-to-end case runs niri 26.04 and expects the
+buggy `\r`.
 
 ## License
 
