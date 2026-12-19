@@ -314,7 +314,18 @@ def expected(case, via):
     return text
 
 
+# Only one compositor at a time can drive a display: cases that give Hyprland the DRM device take turns
+DRM_DISPLAY = threading.Lock()
+
+
 def run_case(case, server):
+    if case.compositor == "hyprland" and drm_device().name.startswith("card"):
+        with DRM_DISPLAY:
+            return run_case_now(case, server)
+    return run_case_now(case, server)
+
+
+def run_case_now(case, server):
     # Short: Hyprland's sockets, under hypr/ and a 63-character instance name, must fit in a socket address
     run = Path(tempfile.mkdtemp(prefix="imtype-", dir="/tmp"))
     run.chmod(0o700)
