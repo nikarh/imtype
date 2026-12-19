@@ -10,6 +10,7 @@ import argparse
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -23,7 +24,9 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 HERE = Path(__file__).resolve().parent
 SCALE = 2  # the output's scale: crisp text when the camera zooms in
 LOGICAL = (1280, 800)
-CANVAS = (1280, 800)  # the animation's size
+STAGE = (1280, 800)  # the screen part of the animation
+CONSOLE = 172  # the strip under it with the commands being run
+CANVAS = (STAGE[0], STAGE[1] + CONSOLE)
 FPS = 25
 BG = (16, 17, 23)
 ACCENT = (139, 124, 246)
@@ -45,7 +48,10 @@ class Recording:
     captions: list = field(default_factory=list)
     # (time, rect or None): where the camera looks from then on (None: the whole screen)
     camera: list = field(default_factory=list)
+    # (start, end, argv, via): each imtype command, shown in the console strip
+    commands: list = field(default_factory=list)
     windows: dict = field(default_factory=dict)  # name -> rect in output pixels
+    titles: dict = field(default_factory=dict)  # name -> the title bar drawn above it, for apps without chrome
     start: float = 0.0
 
     def now(self):
@@ -62,7 +68,7 @@ class Session:
         conf.write_text(
             f"output HEADLESS-1 resolution {LOGICAL[0] * SCALE}x{LOGICAL[1] * SCALE} scale {SCALE}\n"
             f'input type:keyboard xkb_layout "{layout}"\n'
-            "default_border none\ngaps inner 36\ngaps outer 28\nfocus_follows_mouse no\n"
+            "default_border none\nfocus_follows_mouse no\n"
             "seat * hide_cursor 1\n")
         self.env = {**os.environ, "XDG_RUNTIME_DIR": str(self.run), "WLR_BACKENDS": "headless",
                     "WLR_LIBINPUT_NO_DEVICES": "1", "WLR_RENDERER": "pixman"}
@@ -78,6 +84,7 @@ class Session:
             self.swaymsg("input type:keyboard xkb_switch_layout 1")
         self.imtype("status")
         self.rec = Recording()
+        self.places = {}
         self.grabbing = False
 
     @staticmethod
@@ -92,18 +99,30 @@ class Session:
         return subprocess.run(["swaymsg", *args], env=self.env, capture_output=True, text=True, check=True).stdout
 
     def imtype(self, *args):
+        start = self.rec.now() if getattr(self, "grabbing", False) else None
         reply = json.loads(subprocess.run([IMTYPE, *args], env=self.env, capture_output=True, text=True).stdout)
         assert reply["ok"], reply
+        if start is not None:
+            self.rec.commands.append((start, self.rec.now(), args, reply["via"]))
         return reply["via"]
 
-    def open(self, name, argv, env=None):
+    def open(self, name, argv, env=None, title=None, place=None):
         before = self.pids()
         self.procs.append(subprocess.Popen(argv, env=self.env | (env or {}), stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True))
         self.until(lambda: len(self.pids()) > len(before))
         pid = next(p for p in self.pids() if p not in before)
         self.rec.windows[name] = pid
+        if title:
+            self.rec.titles[name] = title
+        if place:
+            self.places[pid] = place
+            self.arrange(pid)
         return pid
+
+    def arrange(self, pid):
+        x, y, w, h = self.places[pid]
+        self.swaymsg(f"[pid={pid}] floating enable, resize set {w} {h}, move position {x} {y}")
 
     def pids(self):
         tree = json.loads(self.swaymsg("-t", "get_tree"))
@@ -121,6 +140,17 @@ class Session:
         time.sleep(seconds)
 
     def start(self):
+        # Apps size themselves once they're up: put each where it belongs again, and wait until it stays there
+        for pid in self.places:
+            self.arrange(pid)
+
+        def placed():
+            rects = self.pids()
+            return all(abs(rects[pid][0] - x * SCALE) <= 2 * SCALE and abs(rects[pid][1] - y * SCALE) <= 2 * SCALE
+                       and abs(rects[pid][2] - rects[pid][0] - w * SCALE) <= 24 * SCALE
+                       for pid, (x, y, w, _) in self.places.items())
+        self.until(placed, 10)
+        time.sleep(0.5)
         rects = self.pids()
         self.rec.windows = {name: rects[pid] for name, pid in self.rec.windows.items()}
         self.rec.start = time.monotonic()
@@ -147,6 +177,7 @@ class Session:
     def pid_of(self, name):
         return self._pids[name]
 
+
     def stop(self):
         self.grabbing = False
         self.grabber.join()
@@ -157,6 +188,16 @@ class Session:
                 pass
         shutil.rmtree(self.run, ignore_errors=True)
         return self.rec
+
+
+def dictate(s, guesses, final, pause=0.16, doubt=0.55):
+    """Live dictation as a recogniser does it: its guess so far as preedit, revised as more is heard (a guess
+    marked with * is wrong, and stays a moment before the fix), then the final text"""
+    for guess in guesses:
+        wrong = guess.endswith("*")
+        s.imtype("preedit", guess.rstrip("*"))
+        time.sleep(doubt if wrong else pause)
+    return s.imtype("text", final)
 
 
 def speak(s, words, pause=0.16):
@@ -187,109 +228,112 @@ def field_of(rect, left, top, width, height):
 
 # Scenes ----------------------------------------------------------------------------------------------------------
 
+BAR = 34  # the drawn title bar's height, logical pixels
 
-def scene_gtk(s):
-    pid = s.open("notes", ["python3", str(HERE / "notes.py"), "Notes"])
-    s._pids = {"notes": pid}
-    time.sleep(1.5)
+
+def centered(w, h, bar=True):
+    top = BAR if bar else 0
+    return ((LOGICAL[0] - w) // 2, (LOGICAL[1] - h + top) // 2 - 8, w, h)
+
+
+def scene_firefox(s):
+    """The whole browser first, then the camera moves in on the text area while words are dictated into it"""
+    profile = s.run / "firefox"
+    (profile / "chrome").mkdir(parents=True)
+    (profile / "user.js").write_text(
+        'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+        'user_pref("browser.aboutwelcome.enabled", false);\n'
+        'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+        'user_pref("browser.startup.homepage_override.mstone", "ignore");\n'
+        'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);\n'
+        'user_pref("browser.toolbars.bookmarks.visibility", "never");\n'
+        'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);\n'
+        'user_pref("ui.systemUsesDarkTheme", 1);\n'
+        'user_pref("layout.spellcheckDefault", 0);\n'
+        'user_pref("sidebar.revamp", false);\n')
+    (profile / "chrome" / "userChrome.css").write_text(".titlebar-buttonbox-container { display: none !important; }\n")
+    server = subprocess.Popen(["python3", "-m", "http.server", "-b", "127.0.0.1", "8417", "-d", str(HERE)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    s.procs.append(server)
+    s.open("firefox", ["firefox", "--profile", str(profile), "--no-remote", "http://localhost:8417/feedback.html"],
+           env={"MOZ_ENABLE_WAYLAND": "1"}, place=centered(1120, 640, bar=False))
+    time.sleep(9)
     s.start()
-    s.caption("GTK 4 text field", "")
-    time.sleep(0.8)
-    s.look(field_of(s.rec.windows["notes"], 0, 0, 0.92, 0.4))
-    time.sleep(0.6)
-    s.caption("Words appear underlined as they are heard, then commit", "input method")
-    speak(s, "Dictation shows each word as it is heard,")
-    s.imtype("text", " ")
-    speak(s, "and settles it into the text once the phrase ends.")
-    time.sleep(0.6)
-    s.imtype("key", "Return")
-    s.caption("Unicode needs no keymap: it goes in as text", "input method")
-    type_words(s, "Ąčēģīķļņšūž · Привет, мир · 日本語 · 😀")
-    time.sleep(1.0)
-    s.look(None)
+    win = s.rec.windows["firefox"]
+    s.caption("Firefox", "")
+    time.sleep(1.6)
+    # The text area sits in the lower part of the page
+    s.look(field_of(win, 0.08, 0.46, 0.84, 0.34))
+    time.sleep(0.9)
+    s.caption("Words show up underlined while they are heard", "input method")
+    first = "The new release fixed the export bug for me,"
+    dictate(s, ["The", "The new", "The new release", "The new release fixed", "The new release fixed the",
+                "The new release fixed the expert*", "The new release fixed the export bug",
+                "The new release fixed the export bug for", "The new release fixed the export bug for me,"],
+            first + " ")
+    s.caption("The guess is revised as more is heard, then committed", "input method")
+    dictate(s, ["and", "and the", "and the dark", "and the dark team*", "and the dark theme",
+                "and the dark theme looks", "and the dark theme looks great.",
+                "and the dark theme looks great. Thank you!"], "and the dark theme looks great. Thank you!")
     time.sleep(1.2)
+    s.look(None)
+    s.caption("Firefox", "input method")
+    time.sleep(2.0)
 
 
 def scene_terminal(s):
-    pid = s.open("foot", ["foot", "-o", "font=DejaVu Sans Mono:size=12", "-o", "pad=18x14",
-                          "-o", "colors-dark.background=1d1f27", "-o", "colors-dark.foreground=e6e8ef",
-                          "bash", "--norc", "-i"], env={"PS1": "\\[\\e[1;35m\\]~/notes\\[\\e[0m\\] ❯ "})
-    s._pids = {"foot": pid}
+    s.open("foot", ["foot", "-o", "font=DejaVu Sans Mono:size=15", "-o", "pad=22x18",
+                    "-o", "colors-dark.background=1d1f27", "-o", "colors-dark.foreground=e6e8ef",
+                    "bash", "--norc", "-i"], env={"PS1": "\\[\\e[1;35m\\]~/notes\\[\\e[0m\\] ❯ "},
+           title="foot — ~/notes", place=centered(900, 440))
     time.sleep(1.5)
     s.start()
     s.caption("foot, a terminal", "")
-    time.sleep(0.6)
-    s.look(field_of(s.rec.windows["foot"], 0, 0, 0.62, 0.32))
-    time.sleep(0.5)
+    time.sleep(1.0)
     s.caption("Text and keys reach the shell in order", "input method")
     type_words(s, 'echo "Hello — Привет — 你好"')
     time.sleep(0.3)
     s.imtype("key", "Return")
-    time.sleep(0.6)
+    time.sleep(0.7)
     type_words(s, "printf '%s\\n' quick brown fox | wc -w")
     time.sleep(0.3)
     s.imtype("key", "Return")
-    time.sleep(1.0)
-    s.look(None)
-    time.sleep(1.0)
+    time.sleep(2.0)
 
 
 def scene_switch(s):
-    left = s.open("left", ["python3", str(HERE / "notes.py"), "With input method"])
+    w, h, gap = 560, 520, 40
+    x = (LOGICAL[0] - 2 * w - gap) // 2
+    y = (LOGICAL[1] - h + BAR) // 2 - 8
+    left = s.open("left", ["python3", str(HERE / "notes.py"), "With input method"],
+                  title="GTK 4 — input method on", place=(x, y, w, h))
     time.sleep(0.8)
     right = s.open("right", ["python3", str(HERE / "notes.py"), "Without input method"],
-                   env={"GTK_IM_MODULE": "gtk-im-context-simple"})
+                   env={"GTK_IM_MODULE": "gtk-im-context-simple"},
+                   title="GTK 4 — input method off", place=(x + w + gap, y, w, h))
     s._pids = {"left": left, "right": right}
     time.sleep(1.5)
     s.focus("left")
     time.sleep(0.5)
     s.start()
-    s.caption("Two windows, the seat's layout switched to Russian", "")
-    time.sleep(1.0)
-    s.look(field_of(s.rec.windows["left"], 0, 0, 1, 0.5))
-    time.sleep(0.5)
+    s.caption("Two windows; the keyboard layout is Russian", "")
+    time.sleep(1.4)
     s.caption("This field takes the input method", "input method")
     type_words(s, "Typed through the input method.")
-    time.sleep(0.5)
+    time.sleep(0.6)
     s.focus("right")
-    s.look(field_of(s.rec.windows["right"], 0, 0, 1, 0.5))
+    time.sleep(0.4)
+    s.caption("This one doesn't: imtype's own keyboard and keymap", "virtual keyboard")
+    type_words(s, "Latin stays Latin under a Russian layout, and Ж stays Ж.")
     time.sleep(0.6)
-    s.caption("This one doesn't: imtype's own keyboard, its own keymap", "virtual keyboard")
-    type_words(s, "Latin stays Latin under a Russian layout — and Ж stays Ж.")
-    time.sleep(0.5)
     s.focus("left")
-    s.look(field_of(s.rec.windows["left"], 0, 0, 1, 0.5))
-    time.sleep(0.6)
+    time.sleep(0.4)
     s.caption("Back again: imtype follows the focus", "input method")
-    type_words(s, " Back to the first window.")
-    time.sleep(0.8)
-    s.look(None)
-    time.sleep(1.2)
+    type_words(s, " Back in the first window.")
+    time.sleep(2.0)
 
 
-def scene_browser(s):
-    profile = s.run / "chromium"
-    pid = s.open("chromium", ["chromium", "--ozone-platform=wayland", "--password-store=basic",
-                              "--use-mock-keychain", "--no-first-run", "--no-default-browser-check",
-                              f"--user-data-dir={profile}", "--app=file://" + str(HERE / "chat.html")])
-    s._pids = {"chromium": pid}
-    time.sleep(4)
-    s.start()
-    s.caption("Chromium", "")
-    time.sleep(0.6)
-    s.look(field_of(s.rec.windows["chromium"], 0, 0.5, 1, 0.5))
-    time.sleep(0.5)
-    s.caption("Live words in a web page, the same way", "input method")
-    speak(s, "With imtype, a script types through the input method,")
-    s.imtype("text", " ")
-    speak(s, "so the page sees real composition events.")
-    time.sleep(1.0)
-    s.look(None)
-    time.sleep(1.0)
-
-
-SCENES = {"gtk": (scene_gtk, "us"), "terminal": (scene_terminal, "us"), "switch": (scene_switch, "us,ru"),
-          "browser": (scene_browser, "us")}
+SCENES = {"firefox": (scene_firefox, "us"), "switch": (scene_switch, "us,ru"), "terminal": (scene_terminal, "us")}
 
 
 # Composition ------------------------------------------------------------------------------------------------------
@@ -333,32 +377,52 @@ def fit(rect, full, aspect, margin=24):
 
 
 def stage(rec, shot):
-    """The screen as it's shown: windows with rounded corners and a soft shadow on the backdrop"""
+    """The screen as it's shown: windows with rounded corners, a title bar where the app has no chrome of its own,
+    and a soft shadow, on the backdrop"""
     size = shot.size
     out = Image.new("RGB", size, BG)
     shadow = Image.new("L", size, 0)
     mask = Image.new("L", size, 0)
     sd, md = ImageDraw.Draw(shadow), ImageDraw.Draw(mask)
-    radius = 14 * SCALE
-    for rect in rec.windows.values():
-        sd.rounded_rectangle((rect[0], rect[1] + 10 * SCALE, rect[2], rect[3] + 10 * SCALE), radius, fill=150)
-        md.rounded_rectangle(rect, radius, fill=255)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(18 * SCALE))
+    radius, bar = 12 * SCALE, BAR * SCALE
+    frames = {}
+    for name, rect in rec.windows.items():
+        x0, y0, x1, y1 = rect
+        frame = (x0, y0 - bar, x1, y1) if name in rec.titles else rect
+        frames[name] = frame
+        sd.rounded_rectangle((frame[0], frame[1] + 14 * SCALE, frame[2], frame[3] + 14 * SCALE), radius, fill=170)
+        md.rounded_rectangle(frame, radius, fill=255)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(22 * SCALE))
     out.paste((0, 0, 0), mask=shadow)
-    out.paste(shot, mask=mask)
+    window = shot.copy()
+    d = ImageDraw.Draw(window)
+    font = ImageFont.truetype(FONT, 14 * SCALE)
+    for name, title in rec.titles.items():
+        x0, y0, x1, _ = rec.windows[name]
+        d.rectangle((x0, y0 - bar, x1, y0 - 1), fill=(38, 41, 53))
+        d.line((x0, y0 - 1, x1, y0 - 1), fill=(30, 32, 42), width=SCALE)
+        for i, color in enumerate(((236, 106, 94), (244, 191, 79), (97, 197, 84))):
+            cx, cy, r = x0 + (18 + i * 20) * SCALE, y0 - bar / 2, 6 * SCALE
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+        d.text(((x0 + x1) / 2, y0 - bar / 2), title, font=font, fill=(168, 172, 189), anchor="mm")
+    out.paste(window, mask=mask)
+    # A hairline around each window, lighter at the top
+    od = ImageDraw.Draw(out)
+    for frame in frames.values():
+        od.rounded_rectangle(frame, radius, outline=(64, 68, 86), width=SCALE)
     return out
 
 
 def caption_layer(text, badge, alpha):
     font = ImageFont.truetype(FONT, 22)
     small = ImageFont.truetype(FONT, 17)
-    layer = Image.new("RGBA", CANVAS, (0, 0, 0, 0))
+    layer = Image.new("RGBA", STAGE, (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
     tw = d.textlength(text, font=font)
     bw = d.textlength(badge, font=small) + 28 if badge else 0
     gap = 14 if badge else 0
     w, h = tw + bw + gap + 44, 52
-    x, y = (CANVAS[0] - w) / 2, CANVAS[1] - h - 26
+    x, y = (STAGE[0] - w) / 2, STAGE[1] - h - 26
     a = int(235 * alpha)
     d.rounded_rectangle((x, y, x + w, y + h), 26, fill=(24, 26, 34, a), outline=(58, 63, 82, a), width=1)
     d.text((x + 22, y + h / 2), text, font=font, fill=(230, 232, 239, int(255 * alpha)), anchor="lm")
@@ -370,9 +434,35 @@ def caption_layer(text, badge, alpha):
     return layer
 
 
+def console_layer(rec, t):
+    """The strip under the screen: the imtype commands run so far, newest last, with what imtype answered"""
+    mono = ImageFont.truetype(FONT_MONO, 17)
+    small = ImageFont.truetype("/usr/share/fonts/TTF/DejaVuSans.ttf", 14)
+    layer = Image.new("RGB", (CANVAS[0], CONSOLE), (11, 12, 16))
+    d = ImageDraw.Draw(layer)
+    d.line((0, 0, CANVAS[0], 0), fill=(42, 45, 58), width=1)
+    d.text((28, 22), "dictation → imtype", font=small, fill=(110, 115, 135), anchor="lm")
+    shown = [c for c in rec.commands if c[0] <= t][-4:]
+    y = 54
+    for n, (start, end, argv, via) in enumerate(shown):
+        newest = n == len(shown) - 1
+        line = shlex.join(["imtype", *argv])
+        if len(line) > 86:
+            line = line[:85] + "…"
+        d.text((28, y), "$", font=mono, fill=ACCENT if newest else (80, 76, 120), anchor="lm")
+        d.text((50, y), line, font=mono, fill=(236, 238, 244) if newest else (120, 125, 142), anchor="lm")
+        if end <= t:
+            answer = f"→ {via.replace('-', ' ')}"
+            d.text((CANVAS[0] - 28, y), answer, font=small,
+                   fill=(ACCENT if via == "input-method" else (236, 160, 84)) if newest else (90, 94, 110),
+                   anchor="rm")
+        y += 28
+    return layer
+
+
 def compose(rec, path):
     full = (0, 0, LOGICAL[0] * SCALE, LOGICAL[1] * SCALE)
-    aspect = CANVAS[0] / CANVAS[1]
+    aspect = STAGE[0] / STAGE[1]
     rec.camera = [(t, fit(r, full, aspect) if r else None) for t, r in rec.camera]
     end = rec.shots[-1].t
     frames, durations, staged, i = [], [], {}, 0
@@ -383,12 +473,15 @@ def compose(rec, path):
         if i not in staged:
             staged = {i: stage(rec, rec.shots[i].image)}
         cam = camera_at(rec, t, full)
-        frame = staged[i].crop(tuple(round(c) for c in cam)).resize(CANVAS, Image.LANCZOS).convert("RGBA")
+        screen = staged[i].crop(tuple(round(c) for c in cam)).resize(STAGE, Image.LANCZOS).convert("RGBA")
         current = [c for c in rec.captions if c[0] <= t]
         if current:
             at, text, badge = current[-1]
-            frame.alpha_composite(caption_layer(text, badge, ease((t - at) / 0.3)))
-        frames.append(frame.convert("RGB"))
+            screen.alpha_composite(caption_layer(text, badge, ease((t - at) / 0.3)))
+        frame = Image.new("RGB", CANVAS)
+        frame.paste(screen.convert("RGB"), (0, 0))
+        frame.paste(console_layer(rec, t), (0, STAGE[1]))
+        frames.append(frame)
         t += 1 / FPS
     # Hold the last frame a moment before the loop starts over
     durations = [1000 // FPS] * len(frames)

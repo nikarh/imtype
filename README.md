@@ -5,7 +5,7 @@ an input method (text-input-v3: GTK, Qt, Chromium, Firefox), the text goes throu
 in any script, with nothing to do with the keyboard. Where it doesn't (terminals such as Alacritty, XWayland apps), a
 virtual keyboard of imtype's own (`zwp_virtual_keyboard_v1`) types it.
 
-<p align="center"><img src="docs/media/gtk.webp" alt="Dictation into a GTK 4 field: words appear underlined as they are heard, then commit" width="800"></p>
+<p align="center"><img src="docs/media/firefox.webp" alt="Dictation into a text area in Firefox: words appear underlined as they are heard, then commit" width="800"></p>
 
 Neither waits for a time to pass. Each reply comes once the text has arrived:
 
@@ -38,10 +38,7 @@ focused field. No keymap, no layout, any script or emoji in one piece, and the a
 exactly what live dictation needs. Most GUI toolkits take it (GTK, Qt, Chromium, Firefox), and so do terminals such as
 foot, kitty, WezTerm and Alacritty.
 
-<p align="center">
-  <img src="docs/media/terminal.webp" alt="Commands typed into foot through the input method, run in order" width="49%">
-  <img src="docs/media/browser.webp" alt="Live dictation into a text area in Chromium" width="49%">
-</p>
+<p align="center"><img src="docs/media/terminal.webp" alt="Commands typed into foot through the input method, run in order" width="800"></p>
 
 ## Prior art and thanks
 

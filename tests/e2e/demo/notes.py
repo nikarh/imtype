@@ -13,7 +13,6 @@ from gi.repository import Gio, Gtk  # noqa: E402
 title = sys.argv[1]
 CSS = b"""
 textview, textview text { font: 17px "Noto Sans"; padding: 22px 26px; background: #1d1f27; color: #e6e8ef; }
-headerbar { background: #262935; }
 """
 
 
@@ -24,9 +23,8 @@ def activate(app):
     Gtk.StyleContext.add_provider_for_display(
         Gtk.Widget.get_display(Gtk.Label()), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     window = Gtk.ApplicationWindow(application=app, title=title)
-    header = Gtk.HeaderBar()
-    header.set_title_widget(Gtk.Label(label=title))
-    window.set_titlebar(header)
+    # No client-side title bar: the recordings draw one for every window alike
+    window.set_decorated(False)
     view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
     window.set_child(view)
     window.present()
