@@ -4,9 +4,10 @@
 [![Release](https://img.shields.io/github/v/release/nikarh/imtype)](https://github.com/nikarh/imtype/releases/latest)
 
 Types text into the focused Wayland window, for dictation and similar tools. Where the focused field takes text from
-an input method (text-input-v3: GTK, Qt, Chromium, Firefox), the text goes through one (`zwp_input_method_v2`), whole,
-in any script, with nothing to do with the keyboard. Where it doesn't (terminals such as Alacritty, XWayland apps), a
-virtual keyboard of imtype's own (`zwp_virtual_keyboard_v1`) types it.
+an input method (text-input-v3: GTK, Qt, Chromium, Firefox, and terminals such as foot, kitty, WezTerm and Alacritty),
+the text goes through one (`zwp_input_method_v2`), whole, in any script, with nothing to do with the keyboard. Where it
+doesn't (XWayland apps, toolkits with their input method support off), a virtual keyboard of imtype's own
+(`zwp_virtual_keyboard_v1`) types it.
 
 <p align="center"><img src="docs/media/firefox.webp" alt="Dictation into a text area in Firefox: words appear underlined as they are heard, then commit" width="800"></p>
 
@@ -40,6 +41,12 @@ focused field. No keymap, no layout, any script or emoji in one piece, and the a
 *preedit*, text that is still being composed (underlined, replaced by the next preedit or the final text), which is
 exactly what live dictation needs. Most GUI toolkits take it (GTK, Qt, Chromium, Firefox), and so do terminals such as
 foot, kitty, WezTerm and Alacritty.
+
+How the app hands committed text on is up to the app. foot, kitty and WezTerm pass it to the program as typed input.
+Alacritty passes it as a paste: a program that turned on bracketed paste (bash, zsh, most TUIs) gets it between paste
+markers and treats it as pasted (bash highlights it until the next key, and a newline in it doesn't run the command).
+Alacritty also only turns its text input on for an input method that was there when it got focus, so start the daemon
+with the session (`imtype --idle 0 status`).
 
 <p align="center"><img src="docs/media/terminal.webp" alt="Commands typed into foot through the input method, run in order" width="800"></p>
 
