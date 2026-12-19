@@ -22,11 +22,15 @@ struct Client {
     buffer: Vec<u8>,
 }
 
-pub fn run(socket: &Path, idle: Duration) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    socket: &Path,
+    idle: Duration,
+    answer: Duration,
+) -> Result<(), Box<dyn std::error::Error>> {
     let fd: OwnedFd = std::io::stdin().as_fd().try_clone_to_owned()?;
     let listener = UnixListener::from(fd);
     listener.set_nonblocking(true)?;
-    let mut typer = match Typer::connect() {
+    let mut typer = match Typer::connect(answer) {
         Ok(typer) => typer,
         Err(e) => return refuse(socket, &listener, &e.to_string()),
     };

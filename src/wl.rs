@@ -10,7 +10,8 @@ use std::os::fd::AsFd as _;
 use std::time::{Duration, Instant};
 
 /// How long an app gets to answer the input method, for apps that never do
-const ACK_TIMEOUT: Duration = Duration::from_millis(300);
+/// How long a new daemon waits for a field that has focus to turn its text input on for it
+const STARTUP_TIMEOUT: Duration = Duration::from_millis(300);
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -48,6 +49,8 @@ struct State {
     pending_active: bool,
     /// Done events so far: commit wants this number back
     serial: u32,
+    /// Activations so far: a field that didn't answer text is waited for again once it is activated anew
+    activations: u32,
     /// Another input method (fcitx, ibus) has the seat
     unavailable: bool,
 }
@@ -62,10 +65,15 @@ pub struct Typer {
     /// A preedit is showing: text replaces it
     preedit: bool,
     started: Instant,
+    /// How long an app gets to answer an input method commit
+    answer_timeout: Duration,
+    /// The activation in which the field didn't answer text in time (foot never does): text isn't waited for until
+    /// it is activated again
+    silent: Option<u32>,
 }
 
 impl Typer {
-    pub fn connect() -> Result<Self, Error> {
+    pub fn connect(answer_timeout: Duration) -> Result<Self, Error> {
         let conn = Connection::connect_to_env()?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -95,13 +103,15 @@ impl Typer {
             keymap: Keymap::default(),
             preedit: false,
             started: Instant::now(),
+            answer_timeout,
+            silent: None,
         };
         // The keyboard is there from the start, with a keymap, rather than made when the first key is due
         typer.upload_keymap()?;
         if typer.im.is_some() && !typer.state.active {
             // A field that already has focus hears of the new input method now, and turns its text input on again a
             // moment later: the first request would otherwise find no input method and type
-            typer.acknowledged()?;
+            typer.answer(STARTUP_TIMEOUT)?;
         }
         Ok(typer)
     }
@@ -144,7 +154,7 @@ impl Typer {
             }
             im.commit_string(text.to_owned());
             im.commit(self.state.serial);
-            self.acknowledged()?;
+            self.acknowledged(false)?;
             return Ok(Response::done(Via::InputMethod));
         }
         self.preedit = false;
@@ -169,7 +179,7 @@ impl Typer {
         im.set_preedit_string(text.to_owned(), end, end);
         im.commit(self.state.serial);
         self.preedit = !text.is_empty();
-        self.acknowledged()?;
+        self.acknowledged(true)?;
         Ok(Response::done(Via::InputMethod))
     }
 
@@ -187,7 +197,7 @@ impl Typer {
         if self.input_method().is_some() {
             // A field that takes text from the input method reports what the key did there the same way (GTK
             // handles keys later than input method text, so the next text could land before this key otherwise)
-            self.acknowledged()?;
+            self.acknowledged(false)?;
         } else {
             self.queue.roundtrip(&mut self.state)?;
         }
@@ -196,16 +206,31 @@ impl Typer {
 
     /// Waits for the app to take in what the input method committed: it answers with its new state (text-input-v3
     /// commit), which the compositor passes on as a done event. Keys sent before that can reach the app ahead of the
-    /// text (GTK holds them back meanwhile). An app that never answers is given `ACK_TIMEOUT`.
-    fn acknowledged(&mut self) -> Result<(), Error> {
+    /// text (GTK holds them back meanwhile). An app that never answers text is given the answer timeout once.
+    ///
+    /// A preedit is always waited for: every app reports it (its cursor moves), and a commit that crosses that report
+    /// in flight carries an old serial, which the app is right to drop. Text and keys are only waited for until the
+    /// field once doesn't answer them in time (foot never does).
+    fn acknowledged(&mut self, always: bool) -> Result<(), Error> {
+        if !always && self.silent == Some(self.state.activations) {
+            return self.conn.flush().map_err(|e| Error::Dispatch(e.into()));
+        }
+        if !self.answer(self.answer_timeout)? && !always {
+            tracing::debug!("no answer from the app: not waiting for its text and keys again");
+            self.silent = Some(self.state.activations);
+        }
+        Ok(())
+    }
+
+    /// Waits for the compositor's next done event, up to `timeout`; false if none came
+    fn answer(&mut self, timeout: Duration) -> Result<bool, Error> {
         let before = self.state.serial;
         self.conn.flush().map_err(|e| Error::Dispatch(e.into()))?;
-        let deadline = Instant::now() + ACK_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         while self.state.serial == before {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                tracing::debug!("no answer from the app to the input method's commit");
-                break;
+                return Ok(false);
             }
             let Some(guard) = self.queue.prepare_read() else {
                 self.queue.dispatch_pending(&mut self.state)?;
@@ -223,7 +248,7 @@ impl Typer {
             }
             self.queue.dispatch_pending(&mut self.state)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn upload_keymap(&mut self) -> Result<(), Error> {
@@ -345,7 +370,10 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            zwp_input_method_v2::Event::Activate => state.pending_active = true,
+            zwp_input_method_v2::Event::Activate => {
+                state.pending_active = true;
+                state.activations = state.activations.wrapping_add(1);
+            }
             zwp_input_method_v2::Event::Deactivate => state.pending_active = false,
             zwp_input_method_v2::Event::Done => {
                 state.serial = state.serial.wrapping_add(1);
