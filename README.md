@@ -155,8 +155,10 @@ software rasterizer.
 
 Two more move focus between windows during one session (GTK 4 to GTK 4 without its input method, GTK 4 to xterm) and
 check that each window gets only its own text, the way it takes it. All cases run side by side, in a few seconds.
-A case that fails is run once more and reported as flaky if it passes then. The one known: under heavy load, Firefox
-can take keys later than input method text sent after them, and it reports nothing imtype could wait for.
+A case that fails is run once more and reported as flaky if it passes then. Firefox can take a key later than input
+method text sent after it (under load, every time), and answers nothing to a key that imtype could wait for: its case
+waits for the page to show what each key did before the next step. A dictation tool that sends keys to Firefox has to
+expect the same.
 
 ## Known compositor bug: niri 26.04 (smithay)
 

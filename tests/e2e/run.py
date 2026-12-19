@@ -63,6 +63,9 @@ class Case:
     backspace: str = "\x7f"  # what BackSpace sends in a terminal
     late_daemon: bool = False  # the daemon is started anew once the field already has focus
     mod_bytes: str = "\x15"  # what ctrl+u sends in a terminal
+    # The app tells nothing imtype could wait for after a key, and can take it after text sent later: the test waits
+    # for the field to show what the key did before the next step (an http case: the page reports every change)
+    keys_unordered: bool = False
 
 
 def text_app(toolkit):
@@ -81,7 +84,7 @@ CASES = [
     Case("qt6", "sway", text_app("qt6"), "text", "input-method", env={"QT_QPA_PLATFORM": "wayland"}),
     Case("chromium", "sway", chromium(), "text", "input-method", ready="http"),
     Case("firefox", "sway", ["firefox", "--new-instance", "--profile", "{tmp}/firefox", "{url}"], "text",
-         "input-method", ready="http", env={"MOZ_ENABLE_WAYLAND": "1"}),
+         "input-method", ready="http", env={"MOZ_ENABLE_WAYLAND": "1"}, keys_unordered=True),
     # Terminals
     Case("foot", "sway", ["foot", "sh", "-c", CAT], "terminal", "input-method"),
     Case("kitty", "sway", ["kitty", "sh", "-c", CAT], "terminal", "input-method"),
@@ -135,7 +138,11 @@ class Server(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.value = ""
-        self.events = []
+        self.events = []  # (sequence number, event)
+        # The page's reports are requests of their own, which can arrive out of order: each carries its sequence
+        # number, and a value older than the one held is dropped
+        self.value_seq = -1
+        self.lock = threading.Lock()
         self.ready = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -148,12 +155,14 @@ class Server(http.server.ThreadingHTTPServer):
 
             def do_POST(handler):
                 data = handler.rfile.read(int(handler.headers.get("Content-Length", 0))).decode()
-                if handler.path == "/ready":
-                    self.ready.set()
-                elif handler.path == "/event":
-                    self.events.append(data)
-                else:
-                    self.value = data
+                seq = int(handler.headers.get("X-Seq", 0))
+                with self.lock:
+                    if handler.path == "/ready":
+                        self.ready.set()
+                    elif handler.path == "/event":
+                        self.events.append((seq, data))
+                    elif seq > self.value_seq:
+                        self.value, self.value_seq = data, seq
                 handler.send_response(204)
                 handler.end_headers()
 
@@ -297,10 +306,10 @@ def stop_daemons(run):
             os.kill(int(proc.name), signal.SIGTERM)
 
 
-def expected(case, via):
-    """What the application should hold after STEPS, delivered the way imtype says it was"""
+def expected(case, via, steps=STEPS):
+    """What the application should hold after steps, delivered the way imtype says it was"""
     text = ""
-    for kind, arg in STEPS:
+    for kind, arg in steps:
         if kind == "text":
             if case.kind == "terminal":
                 arg = arg.replace("\n", "\r" if via == "keyboard" else case.im_newline)
@@ -418,12 +427,20 @@ def run_case_now(case, server):
         if case.late_daemon:
             stop_daemons(run)
         vias = set()
-        for kind, arg in STEPS:
+        for i, (kind, arg) in enumerate(STEPS):
             if kind == "key":
                 if arg == "MOD":
                     arg = "shift+Return" if case.kind == "text" else "ctrl+u"
                 *mods, key = arg.split("+")
+                seen = server.value_seq
                 reply = imtype(["key", "+".join([*mods, key])], env)
+                if case.keys_unordered and reply.get("ok"):
+                    # A value reported after the key was sent: the field may still be reporting the text before it
+                    want = expected(case, case.via, STEPS[:i + 1])
+                    try:
+                        wait(lambda: server.value_seq > seen and server.value == want, f"{arg} in the field", 5)
+                    except TimeoutError:
+                        pass
             else:
                 reply = imtype([kind, arg], env)
                 if kind == "text":
@@ -448,7 +465,7 @@ def run_case_now(case, server):
         if via != case.via:
             return False, f"{detail}, expected via {case.via}"
         if got() != want:
-            events = "".join(f"\n      | {e}" for e in server.events[-40:]) if case.ready == "http" else ""
+            events = "".join(f"\n      | {e}" for e in [e for _, e in sorted(server.events)][-40:]) if case.ready == "http" else ""
             return False, f"{detail}\n      want {want!r}\n      got  {got()!r}{events}"
         return True, detail
     finally:
