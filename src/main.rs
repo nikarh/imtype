@@ -6,6 +6,10 @@ mod keymap;
 mod protocol;
 mod wl;
 
+// musl's allocator is slow and keeps what is freed: mimalloc replaces it in the static build.
+#[cfg(target_env = "musl")]
+extern crate libmimalloc_sys as _;
+
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,6 +31,7 @@ Usage:
   imtype daemon           the daemon, with the listening socket as stdin; clients start it themselves
 
 Options:
+  -V, --version           print the version
   --idle SECS             how long a daemon this starts stays without requests (default 600)
 
 Environment:
@@ -53,6 +58,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut args = pico_args::Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         std::io::stdout().write_all(USAGE.as_bytes())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.contains(["-V", "--version"]) {
+        writeln!(std::io::stdout(), "imtype {}", env!("IMTYPE_VERSION"))?;
         return Ok(ExitCode::SUCCESS);
     }
     let idle = Duration::from_secs(args.opt_value_from_str("--idle")?.unwrap_or(600));

@@ -54,3 +54,6 @@ debug = false
 lto = true
 codegen-units = 1
 strip = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+libmimalloc-sys = { version = "0.1.49", features = ["override"] }
