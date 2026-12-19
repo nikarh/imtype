@@ -29,6 +29,9 @@ Usage:
 Options:
   --idle SECS             how long a daemon this starts stays without requests (default 600)
 
+Environment:
+  IMTYPE_SOCKET           the daemon's socket, instead of $XDG_RUNTIME_DIR/imtype-<display>.sock
+
 The reply is printed as JSON; the exit status is 1 when it isn't ok.
 ";
 
@@ -109,6 +112,9 @@ fn modifier(name: &str) -> Result<Modifier, String> {
 
 /// One daemon per Wayland display: `$XDG_RUNTIME_DIR/imtype-<display>.sock`
 fn socket_path() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("IMTYPE_SOCKET") {
+        return Ok(PathBuf::from(path));
+    }
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
     let display = std::env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "wayland-0".into());
     let name = Path::new(&display)
@@ -159,6 +165,8 @@ fn connect(socket: &Path, idle: Duration) -> std::io::Result<UnixStream> {
         .args(["--idle", &idle.as_secs().to_string(), "daemon"])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(listener)))
         .stdout(Stdio::null())
+        // A caller reading this client's output to its end would otherwise wait for the daemon too
+        .stderr(Stdio::null())
         .process_group(0)
         .spawn()?;
     // The socket listens from the moment it was bound: this connection waits in its backlog until the daemon is up

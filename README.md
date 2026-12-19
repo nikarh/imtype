@@ -53,9 +53,20 @@ Programs talk to the socket directly: one JSON object per line, one reply per li
 
 ## Tests
 
-`cargo test`, and `tests/lab/run.sh`, which starts a headless sway and types into Alacritty, a GTK 4 window and
-Chromium (with and without its input method support), with the seat's layout switched to Russian, comparing every
-byte. It needs sway, alacritty, chromium and python-gobject with GTK 4.
+`cargo test`, and `mise run e2e`: `tests/e2e/run.py` in an Arch container (podman or docker). Each case starts its
+own headless compositor, with the seat's layout switched to Russian, opens an app with a focused field, types
+Latin, Latvian, Cyrillic, CJK, emoji and every ASCII symbol, presses keys between texts, and compares every byte the
+app ends up with, and checks which path imtype chose:
+
+| | input method | keyboard |
+|---|---|---|
+| sway | GTK 3, GTK 4, Qt 6, Chromium, Firefox, foot, kitty, WezTerm, Alacritty, tmux in foot | GTK 4 and Qt 6 with their input method off, xterm through XWayland, GTK 4 when another input method holds the seat |
+| labwc | GTK 4, Alacritty | |
+| cage | | GTK 4 (no input method protocol) |
+| weston | | fails with a clear error (no seat, no virtual keyboard) |
+
+Two more move focus between windows during one session (GTK 4 to GTK 4 without its input method, GTK 4 to xterm) and
+check that each window gets only its own text, the way it takes it. All cases run side by side, in a few seconds.
 
 ## License
 

@@ -11,13 +11,25 @@ use std::fmt::Write as _;
 
 use crate::protocol::Modifier;
 
-/// Linux input keycodes (evdev): xkb's are these plus 8
-const POOL: [u32; 47] = [
-    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, // 1 … =
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, // q … ]
-    30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, // a … `
-    43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, // \ … /
-];
+/// Lock keys, left out of the pool: an app may track their state
+const LOCKS: [u32; 3] = [58, 69, 70];
+
+/// The keys characters go on: Linux input keycodes (evdev, xkb's are these plus 8) up to 247, the last one X11 can
+/// carry, except named, modifier and lock keys. A key gets a new character only once all the others are taken: X11
+/// apps (through `XWayland`) read the keymap after the keys that came with it, so a key that just changed meaning can
+/// type the new character. The more keys, the longer ago its last use.
+fn pool() -> impl Iterator<Item = u32> {
+    (2..=247).filter(|code| {
+        !NAMED.iter().any(|n| n.1 == *code)
+            && !MODIFIERS.iter().any(|m| m.2 == *code)
+            && !LOCKS.contains(code)
+            && fixed_codes().all(|f| f != *code)
+    })
+}
+
+fn fixed_codes() -> impl Iterator<Item = u32> {
+    ['\n', '\t'].into_iter().filter_map(fixed)
+}
 
 /// Keys with their usual meaning, always in the keymap: (name, evdev code)
 const NAMED: [(&str, u32); 11] = [
@@ -49,11 +61,23 @@ pub struct Stroke {
     pub mask: u32,
 }
 
-#[derive(Default)]
 pub struct Keymap {
     /// The character on each pool key, and when it was last typed
     keys: HashMap<char, (u32, u64)>,
     clock: u64,
+}
+
+impl Default for Keymap {
+    /// Printable ASCII is on its keys from the start, typed long ago: text in it never changes the keymap
+    fn default() -> Self {
+        let mut keymap = Self {
+            keys: HashMap::new(),
+            clock: 0,
+        };
+        let ascii: Vec<char> = (' '..='~').collect();
+        keymap.assign(&ascii);
+        keymap
+    }
 }
 
 impl Keymap {
@@ -68,7 +92,7 @@ impl Keymap {
             let mut run: Vec<char> = Vec::new();
             while let Some(&c) = chars.peek() {
                 if fixed(c).is_none() && !needed.contains(&c) {
-                    if needed.len() == POOL.len() {
+                    if needed.len() == pool().count() {
                         break;
                     }
                     needed.push(c);
@@ -84,13 +108,23 @@ impl Keymap {
         runs
     }
 
-    /// The stroke for a named key, such as Return, with modifiers
-    pub fn key(name: &str, modifiers: &[Modifier]) -> Option<Stroke> {
-        let code = NAMED.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))?.1;
-        Some(Stroke {
-            code,
-            mask: mask(modifiers),
-        })
+    /// The stroke for a key with modifiers: a named one, such as Return, or a single character, such as the u of
+    /// ctrl+u. A character may need a new keymap first, returned with it.
+    pub fn key(&mut self, name: &str, modifiers: &[Modifier]) -> Option<(Option<String>, Stroke)> {
+        if let Some(&(_, code)) = NAMED.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            let mask = mask(modifiers);
+            return Some((None, Stroke { code, mask }));
+        }
+        let mut chars = name.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return None;
+        };
+        // Ctrl+U and Ctrl+Shift+U are the same key with different modifiers: the character is the lowercase one
+        let c = c.to_lowercase().next().unwrap_or(c);
+        let mut run = self.runs(&c.to_string()).pop()?;
+        let mut stroke = run.strokes.pop()?;
+        stroke.mask |= mask(modifiers);
+        Some((run.keymap, stroke))
     }
 
     /// The modifier keys for a mask, to press around a stroke
@@ -124,9 +158,7 @@ impl Keymap {
         if missing.is_empty() {
             return false;
         }
-        let mut free: Vec<u32> = POOL
-            .iter()
-            .copied()
+        let mut free: Vec<u32> = pool()
             .filter(|code| !self.keys.values().any(|(k, _)| k == code))
             .collect();
         // Not enough free keys: the least recently typed characters that this run doesn't need give theirs up
@@ -219,17 +251,24 @@ mod tests {
     #[test]
     fn same_characters_keep_their_keys() {
         let mut keymap = Keymap::default();
-        let first = keymap.runs("hello");
+        let first = keymap.runs("привет");
         assert_eq!(first.len(), 1);
         assert!(first[0].keymap.is_some());
-        let again = keymap.runs("hole");
+        let again = keymap.runs("пир");
         assert!(again[0].keymap.is_none());
         assert_eq!(first[0].strokes[0], again[0].strokes[0]);
     }
 
     #[test]
+    fn ascii_needs_no_new_keymap() {
+        let runs = Keymap::default().runs("Hello, World! ~`{}|\\ 1234567890");
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].keymap.is_none());
+    }
+
+    #[test]
     fn many_characters_split_into_runs() {
-        let text: String = ('a'..='z').chain('A'..='Z').chain('а'..='я').collect();
+        let text: String = ('Ā'..='ſ').chain('Ѐ'..='ӿ').collect();
         let runs = Keymap::default().runs(&text);
         assert_eq!(
             runs.iter().map(|r| r.strokes.len()).sum::<usize>(),
@@ -245,8 +284,8 @@ mod tests {
             }
         }
         assert!(
-            runs[0].keymap.as_ref().unwrap().contains("0x61 "),
-            "the first run has a"
+            runs[0].keymap.as_ref().unwrap().contains("0x1000100 "),
+            "the first run has Ā"
         );
     }
 

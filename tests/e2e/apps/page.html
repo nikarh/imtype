@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- A text field that reports to the test server: "ready" once it has focus in a focused window, then what it holds
+     on every change. -->
+<title>imtype-test</title>
+<textarea id="t" autofocus style="width: 100%; height: 90vh"></textarea>
+<script>
+  const t = document.getElementById("t");
+  const post = (path, body) => fetch(path, { method: "POST", body, keepalive: true });
+  t.addEventListener("input", () => post("/value", t.value));
+  let ready = false;
+  const check = () => {
+    if (!ready && document.hasFocus() && document.activeElement === t) {
+      ready = true;
+      post("/ready", "");
+    }
+  };
+  t.focus();
+  window.addEventListener("focus", check);
+  t.addEventListener("focus", check);
+  setInterval(check, 50);
+</script>

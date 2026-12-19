@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""End-to-end tests: imtype types into real applications under real compositors, and every case checks both what the
+application received (byte for byte) and how imtype delivered it (input method or keyboard).
+
+Usage: tests/e2e/run.py [--imtype PATH] [--only NAME[,NAME…]] [--list]
+
+Each case starts its own headless compositor and application, with the seat's layout switched away from the default,
+and waits for the application to say its field has focus (a file, or a request to the test server) before typing.
+"""
+
+import argparse
+import concurrent.futures
+import http.server
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+APPS = HERE / "apps"
+
+# Pieces as a dictation sends them: Latin, Latvian, Cyrillic, CJK, emoji, punctuation, a tab and a newline, and more
+# than 47 distinct characters, so the keyboard needs several keymaps
+SAMPLE = (
+    "Hello, World! Ąčēģīķļņšūž — Привет, мир: «ёЁжЖ» 日本語 😀 1234567890 "
+    "~`!@#$%^&*()_+-=[]{}|;:'\",.<>/?\ttab\nnew line. The quick brown fox jumps over the lazy dog"
+)
+STEPS = [
+    ("text", SAMPLE[:40]),
+    ("text", SAMPLE[40:100]),
+    ("text", SAMPLE[100:]),
+    ("key", "Return"),
+    ("text", "a"),
+    ("key", "BackSpace"),
+    ("text", "b"),
+    ("key", "MOD"),  # shift+Return in text fields, ctrl+u in terminals (where shift+Return varies)
+    ("preedit", "zz"),
+    ("text", "end"),
+]
+CAT = 'stty raw -echo; touch "$READY"; exec cat > "$OUT"'
+
+
+@dataclass
+class Case:
+    name: str
+    compositor: str
+    app: list[str]
+    kind: str  # "text": a text field; "terminal": the bytes a program in a terminal reads
+    via: str  # how imtype must deliver text: "input-method" or "keyboard"
+    env: dict = field(default_factory=dict)
+    ready: str = "file"  # "file", or "http" for browsers
+    x11: bool = False  # an X11 app: started by sway, which gives it XWayland's DISPLAY
+    before: str = ""  # "hold-input-method": another input method has the seat
+    expect_error: str = ""  # imtype must fail with this in its error, with no app
+    im_newline: str = "\n"  # what a newline committed through the input method becomes in a terminal
+    backspace: str = "\x7f"  # what BackSpace sends in a terminal
+
+
+def text_app(toolkit):
+    return ["python3", str(APPS / "textapp.py"), toolkit, "{out}", "{ready}"]
+
+
+def chromium(*flags):
+    return ["chromium", "--ozone-platform=wayland", *flags, "--password-store=basic", "--use-mock-keychain",
+            "--no-first-run", "--no-default-browser-check", "--user-data-dir={tmp}/chromium", "--app={url}"]
+
+
+CASES = [
+    # Toolkits that take text from an input method
+    Case("gtk4", "sway", text_app("gtk4"), "text", "input-method"),
+    Case("gtk3", "sway", text_app("gtk3"), "text", "input-method"),
+    Case("qt6", "sway", text_app("qt6"), "text", "input-method", env={"QT_QPA_PLATFORM": "wayland"}),
+    Case("chromium", "sway", chromium(), "text", "input-method", ready="http"),
+    Case("firefox", "sway", ["firefox", "--new-instance", "--profile", "{tmp}/firefox", "{url}"], "text",
+         "input-method", ready="http", env={"MOZ_ENABLE_WAYLAND": "1"}),
+    # Terminals
+    Case("foot", "sway", ["foot", "sh", "-c", CAT], "terminal", "input-method"),
+    Case("kitty", "sway", ["kitty", "sh", "-c", CAT], "terminal", "input-method"),
+    Case("wezterm", "sway", ["wezterm", "start", "--always-new-process", "--", "sh", "-c", CAT], "terminal",
+         "input-method"),
+    # Alacritty turns its text input on a moment after it has focus
+    Case("alacritty", "sway", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
+         im_newline="\r"),
+    Case("tmux-in-foot", "sway", ["foot", "tmux", "-f", "/dev/null", "-L", "imtype", "new", CAT], "terminal",
+         "input-method"),
+    # The same toolkits with their input method support off: the keyboard takes over
+    Case("gtk4-no-im", "sway", text_app("gtk4"), "text", "keyboard", env={"GTK_IM_MODULE": "gtk-im-context-simple"}),
+    Case("qt6-no-im", "sway", text_app("qt6"), "text", "keyboard",
+         env={"QT_QPA_PLATFORM": "wayland", "QT_IM_MODULE": "none", "QT_WAYLAND_TEXT_INPUT_PROTOCOL": "none"}),
+    # XWayland: X11 apps have no text-input
+    Case("xterm-xwayland", "sway", ["xterm", "-e", "sh", "-c", CAT], "terminal", "keyboard", x11=True,
+         backspace="\x08"),
+    # Another input method (fcitx, ibus) has the seat: the keyboard takes over even where the field has one
+    Case("gtk4-im-taken", "sway", text_app("gtk4"), "text", "keyboard", before="hold-input-method"),
+    # Other compositors
+    Case("labwc-gtk4", "labwc", text_app("gtk4"), "text", "input-method"),
+    Case("labwc-alacritty", "labwc", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
+         im_newline="\r"),
+    Case("cage-gtk4", "cage", text_app("gtk4"), "text", "keyboard"),
+    Case("weston-gtk4", "weston", [], "text", "", expect_error="the compositor has no"),
+]
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """Serves the test page and takes what it reports"""
+
+    def __init__(self):
+        self.value = ""
+        self.ready = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(handler):
+                body = (APPS / "page.html").read_bytes()
+                handler.send_response(200)
+                handler.send_header("Content-Type", "text/html; charset=utf-8")
+                handler.end_headers()
+                handler.wfile.write(body)
+
+            def do_POST(handler):
+                data = handler.rfile.read(int(handler.headers.get("Content-Length", 0))).decode()
+                if handler.path == "/ready":
+                    self.ready.set()
+                else:
+                    self.value = data
+                handler.send_response(204)
+                handler.end_headers()
+
+            def log_message(handler, *_):
+                pass
+
+        super().__init__(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_address[1]}/page.html"
+
+
+def wait(condition, what, seconds=30):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return
+        time.sleep(0.05)
+    raise TimeoutError(f"no {what} after {seconds} s")
+
+
+def start_compositor(name, run):
+    """A headless compositor of its own; returns its process and the environment for clients"""
+    env = {**os.environ, "XDG_RUNTIME_DIR": str(run), "WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1",
+           "WLR_RENDERER": "pixman", "XKB_DEFAULT_LAYOUT": "lv,ru"}
+    for var in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK"):
+        env.pop(var, None)
+    log = open(run / f"{name}.log", "w")
+    if name == "sway":
+        conf = run / "sway.conf"
+        conf.write_text('output HEADLESS-1 resolution 1600x1000\ninput type:keyboard xkb_layout "lv,ru"\n'
+                        "default_border none\nxwayland enable\n")
+        cmd = ["sway", "-c", str(conf)]
+    elif name == "labwc":
+        cmd = ["labwc"]
+    elif name == "cage":
+        # cage shows one app; a client that keeps the display open stands in until the case starts its own
+        cmd = ["cage", "-d", "--", "sleep", "infinity"]
+    elif name == "weston":
+        cmd = ["weston", "--backend=headless", "--socket=wayland-1", "--idle-time=0"]
+    else:
+        raise ValueError(name)
+    proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
+    wait(lambda: any(p.name.startswith("wayland-") and not p.name.endswith(".lock") for p in run.iterdir()),
+         f"{name} socket", 20)
+    display = next(p.name for p in run.iterdir() if p.name.startswith("wayland-") and not p.name.endswith(".lock"))
+    env["WAYLAND_DISPLAY"] = display
+    if name == "sway":
+        wait(lambda: any(p.name.startswith("sway-ipc.") for p in run.iterdir()), "sway IPC")
+        env["SWAYSOCK"] = str(next(p for p in run.iterdir() if p.name.startswith("sway-ipc.")))
+        # Russian is the active layout: a keyboard that followed the seat's layout would type Cyrillic for Latin
+        subprocess.run(["swaymsg", "-q", "input type:keyboard xkb_switch_layout 1"], env=env, check=True)
+    return proc, env
+
+
+def imtype(args, env):
+    result = subprocess.run([IMTYPE, *args], env=env, capture_output=True, text=True, timeout=30)
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {"ok": False, "error": (result.stdout + result.stderr).strip()}
+
+
+def expected(case, via):
+    """What the application should hold after STEPS, delivered the way imtype says it was"""
+    text = ""
+    for kind, arg in STEPS:
+        if kind == "text":
+            if case.kind == "terminal":
+                arg = arg.replace("\n", "\r" if via == "keyboard" else case.im_newline)
+            text += arg
+        elif kind == "key" and arg.endswith("Return"):
+            text += "\n" if case.kind == "text" else "\r"
+        elif kind == "key" and arg == "MOD":
+            text += "\n" if case.kind == "text" else "\x15"
+        elif kind == "key" and arg == "BackSpace":
+            text = text[:-1] if case.kind == "text" else text + case.backspace
+    return text
+
+
+def run_case(case, server):
+    run = Path(tempfile.mkdtemp(prefix=f"imtype-{case.name}-", dir="/tmp"))
+    run.chmod(0o700)
+    out, ready = run / "out", run / "ready"
+    procs = []
+    try:
+        comp, env = start_compositor(case.compositor, run)
+        procs.append(comp)
+        env |= case.env | {"OUT": str(out), "READY": str(ready)}
+        if case.before == "hold-input-method":
+            # A daemon of its own on another socket binds the input method first
+            held = imtype(["status"], env | {"IMTYPE_SOCKET": str(run / "other.sock")})
+            assert held.get("ok"), held
+        elif case.expect_error:
+            reply = imtype(["status"], env)
+            ok = not reply.get("ok") and case.expect_error in reply.get("error", "")
+            return ok, f"error: {reply.get('error')!r}"
+        else:
+            # A headless seat has no keyboard until imtype's virtual one: without it no window gets keyboard focus
+            assert imtype(["status"], env).get("ok")
+        server.value = ""
+        server.ready.clear()
+        app = [a.format(out=out, ready=ready, tmp=run, url=server.url) for a in case.app]
+        if case.app[0] == "firefox":
+            (run / "firefox").mkdir()
+            (run / "firefox" / "user.js").write_text(
+                'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+                'user_pref("browser.aboutwelcome.enabled", false);\n'
+                'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+                'user_pref("browser.startup.homepage_override.mstone", "ignore");\n')
+        log = open(run / "app.log", "w")
+        if case.x11:
+            import shlex
+            line = f"exec env OUT={shlex.quote(str(out))} READY={shlex.quote(str(ready))} {shlex.join(app)}"
+            subprocess.run(["swaymsg", "-q", line], env=env, check=True)
+        else:
+            procs.append(subprocess.Popen(app, env=env, stdout=log, stderr=log, start_new_session=True))
+        if case.ready == "http":
+            wait(server.ready.is_set, "focused field", 60)
+        else:
+            wait(ready.exists, "focused field", 60)
+
+        if case.compositor == "sway":
+            # A terminal's shell is ready before its window: wait for sway to focus a window
+            def focused_window():
+                tree = json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=env, capture_output=True,
+                                                 text=True).stdout or "{}")
+                stack = [tree]
+                while stack:
+                    node = stack.pop()
+                    if node.get("focused") and node.get("pid"):
+                        return True
+                    stack += node.get("nodes", []) + node.get("floating_nodes", [])
+                return False
+            wait(focused_window, "focused window", 30)
+        # A field may take up text input a moment after it has focus: wait until imtype sees the path this case is for
+        try:
+            wait(lambda: imtype(["status"], env).get("via") == case.via, f"via {case.via}", 5)
+        except TimeoutError:
+            pass
+
+        vias = set()
+        for kind, arg in STEPS:
+            if kind == "key":
+                if arg == "MOD":
+                    arg = "shift+Return" if case.kind == "text" else "ctrl+u"
+                *mods, key = arg.split("+")
+                reply = imtype(["key", "+".join([*mods, key])], env)
+            else:
+                reply = imtype([kind, arg], env)
+                if kind == "text":
+                    vias.add(reply.get("via"))
+            if not reply.get("ok"):
+                return False, f"{kind} {arg!r}: {reply}"
+        via = vias.pop() if len(vias) == 1 else f"mixed {sorted(map(str, vias))}"
+        want = expected(case, via)
+
+        def got():
+            if case.ready == "http":
+                return server.value
+            return out.read_bytes().decode(errors="replace") if out.exists() else ""
+
+        # The reply came once the compositor (and, through the input method, the app) had it; what the app shows
+        # or writes may still be on its way to the file or the server
+        try:
+            wait(lambda: got() == want, "matching text", 5)
+        except TimeoutError:
+            pass
+        detail = f"via {via}"
+        if via != case.via:
+            return False, f"{detail}, expected via {case.via}"
+        if got() != want:
+            return False, f"{detail}\n      want {want!r}\n      got  {got()!r}"
+        return True, detail
+    finally:
+        for proc in reversed(procs):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for proc in procs:
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+        subprocess.run(["pkill", "-f", f"IMTYPE_SOCKET={run}"], check=False)
+        if failed_logs := os.environ.get("SHOW_LOGS"):
+            for f in sorted(run.glob("*.log")):
+                print(f"      --- {f.name}\n" + "".join("      " + l for l in f.read_text(errors="replace").splitlines(True)[-int(failed_logs):]))
+        if os.environ.get("KEEP_LOGS"):
+            print(f"      logs: {run}")
+        else:
+            shutil.rmtree(run, ignore_errors=True)
+
+
+@dataclass
+class Switch:
+    """Two windows on one sway and one imtype daemon: text goes to the first, then the second, then the first again,
+    with focus moved between them. Each must hold only its own text, delivered the way it takes it."""
+
+    name: str
+    first: Case
+    second: Case
+    focus_first: str  # sway criteria for each window
+    focus_second: str
+
+
+SWITCHES = [
+    Switch("switch-gtk4-gtk4-no-im",
+           Case("a", "sway", text_app("gtk4"), "text", "input-method"),
+           Case("b", "sway", text_app("gtk4"), "text", "keyboard",
+                env={"GTK_IM_MODULE": "gtk-im-context-simple"}),
+           "[pid={first}]", "[pid={second}]"),
+    Switch("switch-gtk4-xterm",
+           Case("a", "sway", text_app("gtk4"), "text", "input-method"),
+           Case("b", "sway", ["xterm", "-e", "sh", "-c", CAT], "terminal", "keyboard", x11=True),
+           "[pid={first}]", "[class=XTerm]"),
+]
+
+PARTS = ["Hello — Привет, ", "мир «ёЁ» 日本語 😀 Ąčē ~`{}|\nline two", ", and back again"]
+
+
+def run_switch(sw):
+    run = Path(tempfile.mkdtemp(prefix=f"imtype-{sw.name}-", dir="/tmp"))
+    run.chmod(0o700)
+    procs = []
+    try:
+        comp, env = start_compositor("sway", run)
+        procs.append(comp)
+        assert imtype(["status"], env).get("ok")
+        pids = {}
+        for label, case in (("first", sw.first), ("second", sw.second)):
+            out, ready = run / f"{label}.out", run / f"{label}.ready"
+            app = [a.format(out=out, ready=ready, tmp=run, url="") for a in case.app]
+            app_env = env | case.env | {"OUT": str(out), "READY": str(ready)}
+            if case.x11:
+                import shlex
+                line = f"exec env OUT={shlex.quote(str(out))} READY={shlex.quote(str(ready))} {shlex.join(app)}"
+                subprocess.run(["swaymsg", "-q", line], env=env, check=True)
+            else:
+                log = open(run / f"{label}.log", "w")
+                proc = subprocess.Popen(app, env=app_env, stdout=log, stderr=log, start_new_session=True)
+                procs.append(proc)
+                pids[label] = proc.pid
+            wait(ready.exists, f"{label} window", 60)
+        criteria = {"first": sw.focus_first.format(**pids), "second": sw.focus_second.format(**pids)}
+
+        def focus(label, case):
+            subprocess.run(["swaymsg", "-q", f"{criteria[label]} focus"], env=env, check=True)
+            try:
+                wait(lambda: imtype(["status"], env).get("via") == case.via, f"via {case.via}", 5)
+            except TimeoutError:
+                pass
+
+        typed = {"first": [], "second": []}
+        for label, case, part in (("first", sw.first, PARTS[0]), ("second", sw.second, PARTS[1]),
+                                  ("first", sw.first, PARTS[2])):
+            focus(label, case)
+            reply = imtype(["text", part], env)
+            if not reply.get("ok") or reply.get("via") != case.via:
+                return False, f"{label} window: {reply}, expected via {case.via}"
+            typed[label].append(part)
+        problems = []
+        for label, case in (("first", sw.first), ("second", sw.second)):
+            text = "".join(typed[label])
+            want = text.replace("\n", "\r") if case.kind == "terminal" and case.via == "keyboard" else text
+            out = run / f"{label}.out"
+
+            def got():
+                return out.read_bytes().decode(errors="replace") if out.exists() else ""
+            try:
+                wait(lambda: got() == want, "matching text", 5)
+            except TimeoutError:
+                problems.append(f"{label} window\n      want {want!r}\n      got  {got()!r}")
+        if problems:
+            return False, "\n      ".join(problems)
+        return True, f"{sw.first.via} → {sw.second.via} → {sw.first.via}"
+    finally:
+        for proc in reversed(procs):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for proc in procs:
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+        if os.environ.get("KEEP_LOGS"):
+            print(f"      logs: {run}")
+        else:
+            shutil.rmtree(run, ignore_errors=True)
+
+
+def main():
+    global IMTYPE
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--imtype", default=str(HERE.parent.parent / "target" / "release" / "imtype"))
+    parser.add_argument("--only", default="")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    args = parser.parse_args()
+    IMTYPE = str(Path(args.imtype).resolve())
+    cases = [c for c in [*CASES, *SWITCHES] if not args.only or c.name in args.only.split(",")]
+    if args.list:
+        for c in cases:
+            print(f"{c.name:18} {getattr(c, 'compositor', 'sway'):7} {getattr(c, 'via', 'switch') or 'error'}")
+        return 0
+    def one(case):
+        try:
+            if isinstance(case, Switch):
+                return run_switch(case)
+            server = Server()
+            try:
+                return run_case(case, server)
+            finally:
+                server.shutdown()
+                server.server_close()
+        except Exception as e:  # noqa: BLE001 - a case that breaks is a failure, the rest still run
+            return False, f"{type(e).__name__}: {e}"
+
+    # Each case has a compositor, a runtime directory and an imtype daemon of its own: they run side by side
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        futures = {pool.submit(one, case): case for case in cases}
+        for future in concurrent.futures.as_completed(futures):
+            ok, detail = future.result()
+            print(f"{'ok  ' if ok else 'FAIL'}  {futures[future].name:22} {detail}", flush=True)
+            failed += not ok
+    print(f"\n{len(cases) - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -169,11 +169,13 @@ impl Typer {
     }
 
     pub fn key(&mut self, name: &str, modifiers: &[Modifier]) -> Result<Response, Error> {
-        let Some(stroke) = Keymap::key(name, modifiers) else {
+        let Some((keymap, stroke)) = self.keymap.key(name, modifiers) else {
             return Ok(Response::failed(format!("unknown key {name}")));
         };
         self.queue.roundtrip(&mut self.state)?;
-        if self.keyboard.is_none() {
+        if let Some(keymap) = keymap {
+            self.upload(&keymap)?;
+        } else if self.keyboard.is_none() {
             self.upload_keymap()?;
         }
         self.press(stroke)?;

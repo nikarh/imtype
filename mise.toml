@@ -11,7 +11,7 @@ run = "cargo fmt"
 [tasks.build]
 run = "cargo build --release"
 
-[tasks.lab]
-description = "End-to-end: type into a terminal, GTK and Chromium in a headless sway"
+[tasks.e2e]
+description = "End-to-end: every app and compositor in tests/e2e, in a container, side by side"
 depends = ["build"]
-run = "tests/lab/run.sh"
+run = "tests/e2e/container.sh"

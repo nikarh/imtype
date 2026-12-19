@@ -26,7 +26,10 @@ pub fn run(socket: &Path, idle: Duration) -> Result<(), Box<dyn std::error::Erro
     let fd: OwnedFd = std::io::stdin().as_fd().try_clone_to_owned()?;
     let listener = UnixListener::from(fd);
     listener.set_nonblocking(true)?;
-    let mut typer = Typer::connect()?;
+    let mut typer = match Typer::connect() {
+        Ok(typer) => typer,
+        Err(e) => return refuse(socket, &listener, &e.to_string()),
+    };
     let mut clients: Vec<Client> = Vec::new();
     let mut deadline = Instant::now() + idle;
     tracing::info!(socket = %socket.display(), "ready");
@@ -169,6 +172,28 @@ fn shut_down(
     }
     tracing::info!("idle, exiting");
     Ok(())
+}
+
+/// Without a usable compositor: the socket goes, and the clients that already connected (the one that started this
+/// daemon among them, as it connects under the lock) get the reason instead of a closed connection
+fn refuse(
+    socket: &Path,
+    listener: &UnixListener,
+    error: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tracing::error!("{error}");
+    let lock = File::create(lock_path(socket))?;
+    flock(&lock, FlockOperation::LockExclusive)?;
+    let _ = std::fs::remove_file(socket);
+    let mut reply = serde_json::to_vec(&Response::failed(error.to_owned()))?;
+    reply.push(b'\n');
+    while let Ok((stream, _)) = listener.accept() {
+        stream.set_nonblocking(false)?;
+        let mut line = String::new();
+        let _ = std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line);
+        let _ = (&stream).write_all(&reply);
+    }
+    Err(error.into())
 }
 
 pub fn lock_path(socket: &Path) -> std::path::PathBuf {
