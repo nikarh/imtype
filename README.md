@@ -143,7 +143,7 @@ app ends up with, and checks which path imtype chose:
 |---|---|---|
 | sway | GTK 3, GTK 4, Qt 6, Chromium, Firefox, foot, kitty, WezTerm, Alacritty, tmux in foot | GTK 4 and Qt 6 with their input method off, xterm through XWayland, GTK 4 when another input method holds the seat |
 | labwc | GTK 4, Alacritty | |
-| niri (nested in sway) | GTK 4, Alacritty (ctrl+u arrives as niri's own key, see below) | GTK 4 with its input method off |
+| niri (nested in sway) | GTK 4, Alacritty (ctrl+u arrives as keypad Enter, a smithay bug, see below) | GTK 4 with its input method off |
 | Hyprland (on a DRM device) | GTK 4, Alacritty | |
 | cage | | GTK 4 (no input method protocol) |
 | weston | | fails with a clear error (no seat, no virtual keyboard) |
@@ -151,14 +151,28 @@ app ends up with, and checks which path imtype chose:
 niri and Hyprland have no headless backend: niri runs in a headless sway. Hyprland needs a DRM device, which
 `tests/e2e/container.sh` passes to the container: with a GPU's render node it runs in that niri, all of them
 rendering on the GPU; with only a virtual display (vkms, in CI) it drives that display itself, rendered by Mesa's
-software rasterizer. niri gives a window its own keymap when it gets focus, and passes on the virtual keyboard's
-only when it changes: a key on a character (the u of ctrl+u) sent with a keymap from before the window had focus
-arrives as niri's key with that code.
+software rasterizer.
 
 Two more move focus between windows during one session (GTK 4 to GTK 4 without its input method, GTK 4 to xterm) and
 check that each window gets only its own text, the way it takes it. All cases run side by side, in a few seconds.
 A case that fails is run once more and reported as flaky if it passes then. The one known: under heavy load, Firefox
 can take keys later than input method text sent after them, and it reports nothing imtype could wait for.
+
+## Known compositor bug: niri 26.04 (smithay)
+
+Smithay, the library niri is built on (as of commit `ff5fa7df`, used by niri 26.04), doesn't send a virtual
+keyboard's keymap to a `wl_keyboard` bound after that keymap became active. `KeyboardHandle::send_keymap` skips the
+keymap when its hash equals the seat-wide active keymap's, and a newly bound keyboard gets the seat's own keymap. A
+window opened after imtype uploaded its keymap (a new Alacritty, say) then reads imtype's keys with niri's keymap:
+the u of ctrl+u arrives as keypad Enter, and the terminal gets `\r` instead of `\x15`. Keys with a meaning of their
+own (Return, BackSpace) and text through the input method are unaffected, and uploading the same keymap again is
+skipped for the same reason.
+
+Smithay fixed it by reworking virtual keyboards into regular input devices
+([Smithay/smithay#2159](https://github.com/Smithay/smithay/pull/2159), commit `2bf8be86`), and niri master uses
+that ([niri-wm/niri#4548](https://github.com/niri-wm/niri/pull/4548), commit `7da6ae44`). Update niri once a release
+includes it. Meanwhile a key press on a physical keyboard makes niri send its keymap again, after which
+imtype's next keymap change reaches the window. The `niri-alacritty` end-to-end case expects the buggy `\r`.
 
 ## License
 

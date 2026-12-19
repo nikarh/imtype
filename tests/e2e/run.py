@@ -113,9 +113,9 @@ CASES = [
          im_newline="\r"),
     # niri has no headless backend: it runs nested in a headless sway (its winit backend, rendered by llvmpipe)
     Case("niri-gtk4", "niri", text_app("gtk4"), "text", "input-method"),
-    # niri gives a window that gets focus its own keymap, and passes the virtual keyboard's on only when it changes:
-    # keys with a meaning of their own (Return, BackSpace) are right, but the u of ctrl+u, on a key of imtype's keymap
-    # that was sent before the window opened, arrives as niri's key with that code (KP_Enter): ctrl+u becomes \r
+    # A smithay bug (niri 26.04; fixed in smithay#2159 and niri#4548, see the README): a window opened after imtype
+    # uploaded its keymap gets niri's keymap, and keys on imtype's own keys are read with it. Return and BackSpace are
+    # right, but the u of ctrl+u arrives as niri's key with that code (KP_Enter): ctrl+u becomes \r
     Case("niri-alacritty", "niri", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
          im_newline="\r", mod_bytes="\r"),
     Case("niri-gtk4-no-im", "niri", text_app("gtk4"), "text", "keyboard",
