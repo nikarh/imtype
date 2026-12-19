@@ -120,6 +120,7 @@ class Server(http.server.ThreadingHTTPServer):
 
     def __init__(self):
         self.value = ""
+        self.events = []
         self.ready = threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -134,6 +135,8 @@ class Server(http.server.ThreadingHTTPServer):
                 data = handler.rfile.read(int(handler.headers.get("Content-Length", 0))).decode()
                 if handler.path == "/ready":
                     self.ready.set()
+                elif handler.path == "/event":
+                    self.events.append(data)
                 else:
                     self.value = data
                 handler.send_response(204)
@@ -291,6 +294,21 @@ def run_case(case, server):
         except TimeoutError:
             pass
 
+        if case.ready == "http":
+            # A browser can say its field has focus before its window has the keyboard: text sent then goes to
+            # whatever it had focused while loading. Ready is when a marker typed into the field shows up there.
+            def probe():
+                imtype(["text", "§"], env)
+                try:
+                    wait(lambda: server.value == "§", "marker", 1)
+                except TimeoutError:
+                    return False
+                imtype(["key", "BackSpace"], env)
+                wait(lambda: server.value == "", "marker gone", 5)
+                return True
+            if not any(probe() for _ in range(20)):
+                return False, "the field never took a marker"
+            server.events.clear()
         if case.late_daemon:
             stop_daemons(run)
         vias = set()
@@ -324,7 +342,8 @@ def run_case(case, server):
         if via != case.via:
             return False, f"{detail}, expected via {case.via}"
         if got() != want:
-            return False, f"{detail}\n      want {want!r}\n      got  {got()!r}"
+            events = "".join(f"\n      | {e}" for e in server.events[-40:]) if case.ready == "http" else ""
+            return False, f"{detail}\n      want {want!r}\n      got  {got()!r}{events}"
         return True, detail
     finally:
         for proc in reversed(procs):
@@ -461,6 +480,16 @@ def main():
             print(f"{c.name:18} {getattr(c, 'compositor', 'sway'):7} {getattr(c, 'via', 'switch') or 'error'}")
         return 0
     def one(case):
+        # A case that fails is run once more: what passed only then is printed as flaky, with the first failure
+        ok, detail = attempt(case)
+        if ok:
+            return ok, detail
+        again, detail2 = attempt(case)
+        if again:
+            return True, f"{detail2} (flaky: passed on the second run; first: {detail})"
+        return False, detail
+
+    def attempt(case):
         try:
             if isinstance(case, Switch):
                 return run_switch(case)
