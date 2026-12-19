@@ -186,8 +186,7 @@ def sockets(run):
 
 
 def drm_device():
-    """The DRM node a compositor that only renders with a GPU can use: a render node, or a display-only one (vkms in
-    CI) through Mesa's software rasterizer"""
+    """The DRM node Hyprland renders on: a GPU's render node, or else a display-only device (vkms in CI)"""
     nodes = sorted(Path("/dev/dri").glob("renderD*")) or sorted(Path("/dev/dri").glob("card*"))
     if not nodes:
         raise RuntimeError("no DRM device (/dev/dri): Hyprland needs one, even to render in software")
@@ -195,59 +194,33 @@ def drm_device():
 
 
 def start_compositor(name, run, gpu=False):
-    """A headless compositor of its own; returns its processes and the environment for clients. A compositor without
-    a headless backend runs nested in one that has (its parent in NESTED). gpu: render through a DRM device, for a
-    nested Hyprland, which allocates its buffers there."""
-    if name in NESTED:
-        procs, env = start_compositor(NESTED[name], run, gpu=gpu or name == "hyprland")
+    """A headless compositor of its own; returns its processes and the environment for clients.
+
+    A compositor without a headless backend runs nested in one that has (its parent in NESTED). Hyprland allocates
+    its buffers on a DRM device even when nested: with a GPU's render node, its parents render there too (gpu); with
+    a display-only device (vkms), Hyprland drives that device itself, rendered by Mesa's software rasterizer."""
+    if name == "hyprland" and drm_device().name.startswith("card"):
+        parent = None
+    else:
+        parent = NESTED.get(name)
+    if parent:
+        procs, env = start_compositor(parent, run, gpu=gpu or name == "hyprland")
         for var in ("SWAYSOCK", "NIRI_SOCKET"):
             env.pop(var, None)
+        # The nested compositor connects to its parent; clients, to the nested one
         outer = env.pop("WAYLAND_DISPLAY")
-        log = open(run / f"{name}.log", "w")
-        if name == "niri":
-            conf = run / "niri.kdl"
-            conf.write_text('input {\n    keyboard {\n        xkb {\n            layout "lv,ru"\n        }\n    }\n}\n'
-                            "hotkey-overlay {\n    skip-at-startup\n}\n")
-            cmd = ["niri", "-c", str(conf)]
-        elif name == "hyprland":
-            conf = run / "hyprland.lua"
-            conf.write_text('hl.config({\n'
-                            '    input = { kb_layout = "lv,ru" },\n'
-                            "    misc = { disable_hyprland_logo = true, disable_splash_rendering = true },\n"
-                            "    ecosystem = { no_update_news = true, no_donation_nag = true },\n"
-                            "})\n")
-            cmd = ["Hyprland", "-c", str(conf)]
-        else:
-            raise ValueError(name)
-        # Without the session bus: niri would start portals on it and wait for them
-        child_env = {k: v for k, v in env.items() if k != "DBUS_SESSION_BUS_ADDRESS"} | {"WAYLAND_DISPLAY": outer}
-        before = sockets(run)
-        procs.append(subprocess.Popen(cmd, env=child_env, stdout=log, stderr=log, start_new_session=True))
-        wait(lambda: sockets(run) - before, f"{name} socket", 20)
-        env["WAYLAND_DISPLAY"] = (sockets(run) - before).pop()
-        if name == "niri":
-            wait(lambda: any(p.name.startswith("niri.wayland-") for p in run.iterdir()), "niri IPC")
-            env["NIRI_SOCKET"] = str(next(p for p in run.iterdir() if p.name.startswith("niri.wayland-")))
-            # Russian is the active layout, as on sway (once niri answers on its socket)
-            wait(lambda: subprocess.run(["niri", "msg", "action", "switch-layout", "1"], env=env,
-                                        capture_output=True).returncode == 0, "niri IPC reply")
-        elif name == "hyprland":
-            wait(lambda: any((run / "hypr").glob("*/.socket.sock")), "Hyprland IPC")
-            env["HYPRLAND_INSTANCE_SIGNATURE"] = next((run / "hypr").glob("*/.socket.sock")).parent.name
-            # Russian is the active layout, as on sway
-            wait(lambda: subprocess.run(["hyprctl", "switchxkblayout", "all", "1"], env=env,
-                                        capture_output=True).returncode == 0, "Hyprland IPC reply")
-        return procs, env
-    env = {**os.environ, "XDG_RUNTIME_DIR": str(run), "WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1",
-           "WLR_RENDERER": "pixman", "XKB_DEFAULT_LAYOUT": "lv,ru"}
-    for var in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "NIRI_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE"):
-        env.pop(var, None)
+        child_env = env | {"WAYLAND_DISPLAY": outer}
+    else:
+        procs = []
+        env = {**os.environ, "XDG_RUNTIME_DIR": str(run), "WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1",
+               "WLR_RENDERER": "pixman", "XKB_DEFAULT_LAYOUT": "lv,ru"}
+        for var in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK", "NIRI_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE"):
+            env.pop(var, None)
+        child_env = env
     log = open(run / f"{name}.log", "w")
     if name == "sway":
         if gpu:
             env |= {"WLR_RENDERER": "gles2", "WLR_RENDER_DRM_DEVICE": str(drm_device())}
-            if drm_device().name.startswith("card"):
-                env["GBM_ALWAYS_SOFTWARE"] = "1"
         conf = run / "sway.conf"
         conf.write_text('output HEADLESS-1 resolution 1600x1000\ninput type:keyboard xkb_layout "lv,ru"\n'
                         "default_border none\nxwayland enable\n")
@@ -259,17 +232,49 @@ def start_compositor(name, run, gpu=False):
         cmd = ["cage", "-d", "--", "sleep", "infinity"]
     elif name == "weston":
         cmd = ["weston", "--backend=headless", "--socket=wayland-1", "--idle-time=0"]
+    elif name == "niri":
+        conf = run / "niri.kdl"
+        conf.write_text('input {\n    keyboard {\n        xkb {\n            layout "lv,ru"\n        }\n    }\n}\n'
+                        "hotkey-overlay {\n    skip-at-startup\n}\n")
+        cmd = ["niri", "-c", str(conf)]
+        # Without the session bus: niri would start portals on it and wait for them
+        child_env = {k: v for k, v in child_env.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
+    elif name == "hyprland":
+        conf = run / "hyprland.lua"
+        conf.write_text("hl.config({\n"
+                        '    input = { kb_layout = "lv,ru" },\n'
+                        "    misc = { disable_hyprland_logo = true, disable_splash_rendering = true },\n"
+                        "    ecosystem = { no_update_news = true, no_donation_nag = true },\n"
+                        "})\n")
+        cmd = ["Hyprland", "-c", str(conf)]
+        if not parent:
+            # No logind in the container: libseat opens the device itself
+            child_env = child_env | {"LIBSEAT_BACKEND": "noop", "AQ_DRM_DEVICES": str(drm_device()),
+                                     "GBM_ALWAYS_SOFTWARE": "1"}
     else:
         raise ValueError(name)
-    proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=log, start_new_session=True)
-    wait(lambda: sockets(run), f"{name} socket", 20)
-    env["WAYLAND_DISPLAY"] = sockets(run).pop()
+    before = sockets(run)
+    procs.append(subprocess.Popen(cmd, env=child_env, stdout=log, stderr=log, start_new_session=True))
+    wait(lambda: sockets(run) - before, f"{name} socket", 20)
+    env["WAYLAND_DISPLAY"] = (sockets(run) - before).pop()
     if name == "sway":
         wait(lambda: any(p.name.startswith("sway-ipc.") for p in run.iterdir()), "sway IPC")
         env["SWAYSOCK"] = str(next(p for p in run.iterdir() if p.name.startswith("sway-ipc.")))
         # Russian is the active layout: a keyboard that followed the seat's layout would type Cyrillic for Latin
         subprocess.run(["swaymsg", "-q", "input type:keyboard xkb_switch_layout 1"], env=env, check=True)
-    return [proc], env
+    elif name == "niri":
+        wait(lambda: any(p.name.startswith("niri.wayland-") for p in run.iterdir()), "niri IPC")
+        env["NIRI_SOCKET"] = str(next(p for p in run.iterdir() if p.name.startswith("niri.wayland-")))
+        # Russian is the active layout, as on sway (once niri answers on its socket)
+        wait(lambda: subprocess.run(["niri", "msg", "action", "switch-layout", "1"], env=env,
+                                    capture_output=True).returncode == 0, "niri IPC reply")
+    elif name == "hyprland":
+        wait(lambda: any((run / "hypr").glob("*/.socket.sock")), "Hyprland IPC")
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = next((run / "hypr").glob("*/.socket.sock")).parent.name
+        # Russian is the active layout, as on sway
+        wait(lambda: subprocess.run(["hyprctl", "switchxkblayout", "all", "1"], env=env,
+                                    capture_output=True).returncode == 0, "Hyprland IPC reply")
+    return procs, env
 
 
 def imtype(args, env):
