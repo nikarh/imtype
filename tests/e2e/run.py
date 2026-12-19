@@ -113,11 +113,11 @@ CASES = [
          im_newline="\r"),
     # niri has no headless backend: it runs nested in a headless sway (its winit backend, rendered by llvmpipe)
     Case("niri-gtk4", "niri", text_app("gtk4"), "text", "input-method"),
-    # Smithay (niri up to 26.04, fixed upstream) gives a window that opens after imtype's last keymap the
-    # compositor's own keymap and resends the virtual keyboard's only when it changes: imtype changes it before each
-    # request's first key, or the u of ctrl+u here would arrive as niri's key with that code (KP_Enter, \r)
+    # A smithay bug (niri 26.04; fixed in smithay#2159 and niri#4548, see the README): a window opened after imtype
+    # uploaded its keymap gets niri's keymap, and keys on imtype's own keys are read with it. Return and BackSpace are
+    # right, but the u of ctrl+u arrives as niri's key with that code (KP_Enter): ctrl+u becomes \r
     Case("niri-alacritty", "niri", ["alacritty", "-e", "sh", "-c", CAT], "terminal", "input-method",
-         im_newline="\r"),
+         im_newline="\r", mod_bytes="\r"),
     Case("niri-gtk4-no-im", "niri", text_app("gtk4"), "text", "keyboard",
          env={"GTK_IM_MODULE": "gtk-im-context-simple"}),
     # Hyprland has no headless backend either, and allocates its buffers on a DRM device even when nested: it runs in
