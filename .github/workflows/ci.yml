@@ -51,6 +51,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Built on the runner: its glibc is older than the Arch container's, which runs it.
       - run: cargo build --locked --release
+      # Ubuntu's AppArmor keeps unprivileged processes from making user namespaces, which Chromium's sandbox does.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # Compositors, toolkits, terminals and browsers in an Arch container (tests/e2e/Containerfile), each case side by
       # side; the last 40 lines of each log of a failed case are printed.
       - run: tests/e2e/container.sh
