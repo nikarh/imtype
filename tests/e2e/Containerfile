@@ -6,7 +6,7 @@ RUN pacman -Syu --noconfirm --needed \
         gtk3 gtk4 python-gobject pyside6 qt6-wayland \
         chromium firefox \
         ttf-dejavu noto-fonts noto-fonts-cjk noto-fonts-emoji \
-        python procps-ng \
+        python python-pillow grim procps-ng \
     && pacman -Scc --noconfirm \
     # Arch gives compositors file capabilities (realtime scheduling), which an unprivileged container can't run
     && for bin in /usr/bin/*; do getcap "$bin" | grep -q . && setcap -r "$bin"; done; true
