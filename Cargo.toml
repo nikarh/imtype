@@ -1,0 +1,56 @@
+[package]
+name = "imtype"
+version = "0.1.0"
+edition = "2024"
+description = "Types text into the focused Wayland window: through an input method where the field takes one, a virtual keyboard of its own where it doesn't"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nikarh/imtype"
+readme = "README.md"
+keywords = ["wayland", "input-method", "typing", "dictation"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+pico-args = "0.5.0"
+rustix = { version = "1.1.6", features = ["event", "net", "fs", "time", "process", "shm", "mm"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+style = { level = "deny", priority = -1 }
+# wayland-client and serde pull several versions of a few small crates
+multiple_crate_versions = "allow"
+similar_names = "allow"
+struct_field_names = "allow"
+match_bool = "allow"
+missing_errors_doc = "allow"
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,17 @@
+[tools]
+git-cliff = "2.14.2"
+
+[tasks.check]
+description = "Format check, clippy and unit tests"
+run = ["cargo fmt --check", "cargo clippy --all-targets", "cargo test"]
+
+[tasks.fmt]
+run = "cargo fmt"
+
+[tasks.build]
+run = "cargo build --release"
+
+[tasks.lab]
+description = "End-to-end: type into a terminal, GTK and Chromium in a headless sway"
+depends = ["build"]
+run = "tests/lab/run.sh"
