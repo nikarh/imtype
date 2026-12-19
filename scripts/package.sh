@@ -45,11 +45,13 @@ for arch in "$@"; do
     exit 1
   fi
   musl_binary=target/${musl}/release/imtype
-  if readelf -lW "${musl_binary}" | grep -q INTERP; then echo "${musl_binary} isn't static" >&2; exit 1; fi
+  # grep reads to the end in these checks: with -q it stops at the first match, and the command writing to it, cut
+  # off, fails the pipeline under pipefail
+  if readelf -lW "${musl_binary}" | grep INTERP > /dev/null; then echo "${musl_binary} isn't static" >&2; exit 1; fi
   # Stripped, so by mimalloc's option names.
-  strings "${musl_binary}" | grep -q mimalloc || { echo "${musl_binary} doesn't have mimalloc" >&2; exit 1; }
+  strings "${musl_binary}" | grep mimalloc > /dev/null || { echo "${musl_binary} doesn't have mimalloc" >&2; exit 1; }
   for binary in "${musl_binary}" "${gnu_binary}"; do
-    readelf -S -W "${binary}" | grep -q ' \.dep-v0 ' || { echo "${binary} has no dependency list" >&2; exit 1; }
+    readelf -S -W "${binary}" | grep ' \.dep-v0 ' > /dev/null || { echo "${binary} has no dependency list" >&2; exit 1; }
   done
 
   for libc in gnu musl; do

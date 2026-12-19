@@ -32,7 +32,9 @@ Usage:
 
 Options:
   -V, --version           print the version
-  --idle SECS             how long a daemon this starts stays without requests (default 600)
+  --idle SECS             how long a daemon this starts stays without requests (default 600, 0: for good)
+  --answer-timeout MS     how long the daemon waits for an app to take in what the input method sent (default
+                          1000; a busy app can need more; also IMTYPE_ANSWER_TIMEOUT)
 
 Environment:
   IMTYPE_SOCKET           the daemon's socket, instead of $XDG_RUNTIME_DIR/imtype-<display>.sock
@@ -65,11 +67,19 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return Ok(ExitCode::SUCCESS);
     }
     let idle = Duration::from_secs(args.opt_value_from_str("--idle")?.unwrap_or(600));
+    let answer = match args.opt_value_from_str::<_, u64>("--answer-timeout")? {
+        Some(ms) => ms,
+        None => std::env::var("IMTYPE_ANSWER_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000),
+    };
+    let answer = Duration::from_millis(answer);
     let command: String = args.free_from_str()?;
     let socket = socket_path()?;
     let request = match command.as_str() {
         "daemon" => {
-            daemon::run(&socket, idle)?;
+            daemon::run(&socket, idle, answer)?;
             return Ok(ExitCode::SUCCESS);
         }
         "text" => Request::Text {
@@ -88,7 +98,7 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         "status" => Request::Status,
         other => return Err(format!("unknown command {other}\n\n{USAGE}").into()),
     };
-    let response = send(&socket, &request, idle)?;
+    let response = send(&socket, &request, idle, answer)?;
     let mut out = serde_json::to_vec(&response)?;
     out.push(b'\n');
     std::io::stdout().write_all(&out)?;
@@ -140,11 +150,12 @@ fn send(
     socket: &Path,
     request: &Request,
     idle: Duration,
+    answer: Duration,
 ) -> Result<Response, Box<dyn std::error::Error>> {
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
     for _ in 0..3 {
-        let mut stream = connect(socket, idle)?;
+        let mut stream = connect(socket, idle, answer)?;
         stream.write_all(&line)?;
         let mut reply = String::new();
         BufReader::new(&stream).read_line(&mut reply)?;
@@ -155,7 +166,7 @@ fn send(
     Err("the daemon closed the connection without replying".into())
 }
 
-fn connect(socket: &Path, idle: Duration) -> std::io::Result<UnixStream> {
+fn connect(socket: &Path, idle: Duration, answer: Duration) -> std::io::Result<UnixStream> {
     if let Ok(stream) = UnixStream::connect(socket) {
         return Ok(stream);
     }
@@ -171,7 +182,13 @@ fn connect(socket: &Path, idle: Duration) -> std::io::Result<UnixStream> {
     }
     let listener = UnixListener::bind(socket)?;
     Command::new(std::env::current_exe()?)
-        .args(["--idle", &idle.as_secs().to_string(), "daemon"])
+        .args([
+            "--idle",
+            &idle.as_secs().to_string(),
+            "--answer-timeout",
+            &answer.as_millis().to_string(),
+            "daemon",
+        ])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(listener)))
         .stdout(Stdio::null())
         // A caller reading this client's output to its end would otherwise wait for the daemon too

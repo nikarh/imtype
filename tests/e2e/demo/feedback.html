@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Feedback · Lumen Notes</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; background: #14161c; font: 16px/1.5 "Noto Sans", sans-serif; color: #e6e8ef; }
+  header { display: flex; align-items: center; gap: 12px; padding: 16px 40px; border-bottom: 1px solid #262935; }
+  .logo { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, #8b7cf6, #5eb3f0); }
+  header b { font-size: 17px; }
+  header nav { margin-left: auto; display: flex; gap: 24px; color: #9aa0b4; font-size: 15px; }
+  main { max-width: 760px; margin: 36px auto; padding: 0 40px; }
+  h1 { font-size: 28px; margin: 0 0 6px; }
+  p.lead { color: #9aa0b4; margin: 0 0 26px; }
+  label { display: block; font-size: 14px; color: #9aa0b4; margin-bottom: 8px; }
+  .row { display: flex; gap: 14px; margin-bottom: 18px; }
+  .chip { padding: 6px 14px; border-radius: 999px; border: 1px solid #333849; color: #c5c9d6; font-size: 14px; }
+  .chip.on { background: #8b7cf6; border-color: #8b7cf6; color: #14161c; }
+  textarea { width: 100%; box-sizing: border-box; height: 150px; font: 18px/1.5 "Noto Sans", sans-serif; color: inherit;
+             background: #1d1f27; border: 1px solid #333849; border-radius: 14px; padding: 16px 18px; resize: none;
+             outline: none; }
+  textarea:focus { border-color: #8b7cf6; box-shadow: 0 0 0 3px #8b7cf633; }
+  button { margin-top: 18px; padding: 10px 22px; border: 0; border-radius: 10px; background: #8b7cf6; color: #14161c;
+           font: 600 15px "Noto Sans", sans-serif; }
+</style>
+<header><div class="logo"></div><b>Lumen Notes</b><nav><span>Docs</span><span>Changelog</span><span>Feedback</span></nav></header>
+<main>
+  <h1>How is the new release?</h1>
+  <p class="lead">Tell us what works and what doesn't. We read every message.</p>
+  <label>Topic</label>
+  <div class="row"><span class="chip on">General</span><span class="chip">Bug</span><span class="chip">Idea</span></div>
+  <label for="t">Your message</label>
+  <textarea id="t" autofocus spellcheck="false" placeholder="Write here…"></textarea>
+  <button>Send feedback</button>
+</main>
+<script>document.getElementById("t").focus();</script>

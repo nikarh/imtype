@@ -7,6 +7,11 @@
   const t = document.getElementById("t");
   const post = (path, body) => fetch(path, { method: "POST", body, keepalive: true });
   t.addEventListener("input", () => post("/value", t.value));
+  // What the page went through, for a failing case to show
+  post("/event", "load");
+  for (const type of ["keydown", "beforeinput", "compositionstart", "compositionend", "select"]) {
+    t.addEventListener(type, (e) => post("/event", `${type} ${e.key ?? ""} ${e.code ?? ""} ${e.inputType ?? ""} ${JSON.stringify(e.data ?? "")}`));
+  }
   let ready = false;
   const check = () => {
     if (!ready && document.hasFocus() && document.activeElement === t) {
