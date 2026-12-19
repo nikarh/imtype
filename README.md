@@ -1,5 +1,8 @@
 # imtype
 
+[![CI](https://github.com/nikarh/imtype/actions/workflows/ci.yml/badge.svg)](https://github.com/nikarh/imtype/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/nikarh/imtype)](https://github.com/nikarh/imtype/releases/latest)
+
 Types text into the focused Wayland window, for dictation and similar tools. Where the focused field takes text from
 an input method (text-input-v3: GTK, Qt, Chromium, Firefox), the text goes through one (`zwp_input_method_v2`), whole,
 in any script, with nothing to do with the keyboard. Where it doesn't (terminals such as Alacritty, XWayland apps), a
@@ -63,6 +66,32 @@ imtype stands on the shoulders of these, and borrows ideas from most of them:
 
 What imtype does differently: the input method first, the keyboard only for fields that don't take one, a daemon that
 keeps both for as long as it's used, and replies that come when the text has arrived instead of after a sleep.
+
+## Installation
+
+Download an archive from the [releases](https://github.com/nikarh/imtype/releases): `imtype-<arch>-linux-gnu.tar.gz`
+needs glibc 2.28 or later, `imtype-<arch>-linux-musl.tar.gz` is static. `<arch>` is `x86_64` or `aarch64`. The
+[`latest`](https://github.com/nikarh/imtype/releases/tag/latest) pre-release is built from `main` on every change.
+
+```sh
+curl -fL https://github.com/nikarh/imtype/releases/latest/download/imtype-x86_64-linux-gnu.tar.gz | tar xz imtype
+```
+
+### Verify downloads
+
+`SHA256SUMS` is signed with the release key "imtype releases" (ed25519,
+`6D36 0718 14C1 F6E6 1DEB  54CE B6E1 DAE9 2F56 32C8`, valid until 2029-12-18):
+
+```sh
+base=https://github.com/nikarh/imtype/releases/latest/download
+curl -fLO "$base/imtype-x86_64-linux-gnu.tar.gz" -fLO "$base/SHA256SUMS" -fLO "$base/SHA256SUMS.asc"
+curl -fL https://raw.githubusercontent.com/nikarh/imtype/main/docs/signing-key.asc | gpg --import
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Each archive also has a GitHub attestation of where it was built, and of its SBOM:
+`gh attestation verify imtype-x86_64-linux-gnu.tar.gz --repo nikarh/imtype`.
 
 ## Usage
 
