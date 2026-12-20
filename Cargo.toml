@@ -1,6 +1,6 @@
 [package]
 name = "imtype"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Types text into the focused Wayland window: through an input method where the field takes one, a virtual keyboard of its own where it doesn't"
 license = "MIT OR Apache-2.0"
